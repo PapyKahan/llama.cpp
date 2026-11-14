@@ -7831,7 +7831,10 @@ static void * ggml_backend_cuda_vmm_alias(ggml_backend_buffer_t * bufs, const si
         }
     }
     const size_t granularity = ggml_cuda_info().devices[device].vmm_granularity;
-    const size_t reserved    = total + GGML_PAD(ggml_cuda_info().devices[device].total_vram, granularity);
+    size_t mem_free  = 0;
+    size_t mem_total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&mem_free, &mem_total));
+    const size_t reserved    = total + GGML_PAD(mem_total, granularity);
     CUdeviceptr addr = 0;
     if (total == 0 || cuMemAddressReserve(&addr, reserved, 0, 0, 0) != CUDA_SUCCESS) {
         return nullptr;

@@ -724,6 +724,9 @@ struct llama_context::expert_prefetch {
     std::vector<size_t>              group;
     const ggml_tensor *              last_ids = nullptr;
     bool   learned = false;
+    // MoE cache phases: the slots were allocated with the compute buffers of large batches already in place, so
+    // behind them in the memory the cache lends; the context places both again before the next large batch
+    bool   slots_behind = false;
     size_t known   = SIZE_MAX; // the group whose routing is in used
     std::vector<bool> used;
     bool   active  = false;
@@ -1038,6 +1041,7 @@ struct llama_context::expert_prefetch {
             if (alloc_ok && !alloc_slots() && !phases) {
                 depth = 0;
             }
+            slots_behind = phases && !slots.empty() && cache != nullptr && cache->lent_buft(backend) != nullptr;
         }
         active = false;
         i_next = 0;
@@ -4244,6 +4248,26 @@ ggml_status llama_context::graph_compute(
 
 void llama_context::moe_set_phase(bool large) {
     if (large == moe_phase_large) {
+        if (large && prefetch && prefetch->slots_behind) {
+            // The first staging slots are allocated while a large batch runs, behind its compute buffers. A graph
+            // that needs larger compute buffers than the reservation would then find no place for them: the room
+            // they leave is too small, and behind the slots they would be whole in memory the device no longer has.
+            const int64_t t0 = ggml_time_us();
+            synchronize();
+            prefetch->release_slots();
+            for (auto & gs : graph_slots) {
+                gs = graph_slot();
+            }
+            sched_cur = nullptr;
+            sched.reset();
+            prefetch->restore_slots();
+            prefetch->slots_behind = false;
+            sched_need_reserve    = true;
+            sched_reserve_pp_only = true;
+            sched_reserve();
+            sched_reserve_pp_only = false;
+            LLAMA_LOG_INFO("%s: the staging slots before the compute buffers: %.1f ms\n", __func__, (ggml_time_us() - t0)/1e3);
+        }
         return;
     }
     const int64_t t0 = ggml_time_us();
@@ -4252,11 +4276,18 @@ void llama_context::moe_set_phase(bool large) {
     int64_t t_sched = 0;
     int64_t t_slots = 0;
     if (large) {
-        // the cache gives its memory back first, the compute buffers and the staging slots then take it
+        // the cache gives its memory back first, the staging slots and the compute buffers then take it. The compute
+        // buffers come last: what they need beyond the lent memory, and what a graph needs beyond the reservation,
+        // is mapped after them
         int64_t t = ggml_time_us();
         moe_cache->set_phase(true);
         moe_cache->lend(true);
         t_cache = ggml_time_us() - t;
+        t = ggml_time_us();
+        if (prefetch) {
+            prefetch->restore_slots();
+        }
+        t_slots = ggml_time_us() - t;
         t = ggml_time_us();
         cparams.n_ubatch      = moe_ubatch_large;
         sched_need_reserve    = true;
@@ -4264,11 +4295,6 @@ void llama_context::moe_set_phase(bool large) {
         sched_reserve();
         sched_reserve_pp_only = false;
         t_sched = ggml_time_us() - t;
-        t = ggml_time_us();
-        if (prefetch) {
-            prefetch->restore_slots();
-        }
-        t_slots = ggml_time_us() - t;
     } else {
         moe_cache->lend(false);
         int64_t t = ggml_time_us();
