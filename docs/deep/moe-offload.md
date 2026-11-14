@@ -134,15 +134,22 @@ calls, and up to 570 ms when admissions were still in flight. The banks now stay
 slots are mapped a second time, one after the other in one range per device (`ggml_backend_vmm_alias`), and a lent
 buffer type over that range (`ggml_backend_lent_buffer_type_new`, `_set`, `_free`) places the compute buffers and the
 staging slots of large batches in it while the cache lends, from the end of the switch to large batches to the start of
-the switch back. What those buffers need beyond the range is mapped after it, in address space reserved for that, and
-released when they are freed, so the large phase holds no more memory than when the slots were released. A switch then
-maps and unmaps nothing: 15 to 35 ms each way on the test machine, most of it the compute buffers' reservation. The
-CUDA backend's asynchronous copies accept any CUDA buffer type of the device for this. `LLAMA_MOE_CACHE_ALIAS=0`
-releases and maps the lent slots again at each switch.
+the switch back. What those buffers need beyond the range is mapped after it, in address space reserved for that (as
+much as the device has memory), and released when they are freed, so the large phase holds no more memory than when
+the slots were released. A switch then maps and unmaps only that part: 15 to 35 ms each way on the test machine, most
+of it the compute buffers' reservation. The CUDA backend's asynchronous copies accept any CUDA buffer type of the
+device for this. `LLAMA_MOE_CACHE_ALIAS=0` releases and maps the lent slots again at each switch.
+
+The staging slots come first in the range and the compute buffers last. The reservation made at the switch is not
+the largest the compute buffers get: the allocator packs the graphs of some context lengths worse than the graph of
+the full context, and such a graph frees the compute buffers and allocates larger ones. Last in the range, they take
+the same place and only the difference is new memory; with the slots behind them, the place they free is too small
+and the place behind the slots needs their whole size in new memory. The first slots are allocated while a large
+batch runs, behind its compute buffers, so the next large batch places both again (`moe_set_phase`).
 
 With a 13000 MiB cache and an 8200 MiB core, an 8192-token ubatch fits at 262K context on the 24 GB card with a few
-hundred MB of headroom; a larger core ran out of memory around 112K tokens of context, where the allocator packs a
-mid-size graph worse than the full reservation.
+hundred MB of headroom; a larger core ran out of memory around 112K tokens of context, at the first graph larger than
+the reservation.
 
 ## Expert prefetch
 

@@ -547,6 +547,24 @@ F16 kernels are compiled twice for it, about two thirds more CPU time to build t
 draft against 23,602 at the default 10 s), and no decode gain resolved after the 91K-token prompt (47.7 and 41.9 tok/s
 on two servers against 45.8). Not set in the profiles.
 
+### Compute buffers larger than the reservation
+
+2026-11-14, Swift 1.5 Flash-Next IQ3_S as served: 13,000 MiB cache, 8,200 MiB core, 8192-token ubatches, three slots on
+one cache of 262,144 cells, three staging slots of 450 MiB.
+
+The cache lends 4,928 MiB and the compute buffers of large batches are reserved at 4,322.8 MiB. From about 180K cells
+in use the graphs need more: 4,393.4, 4,423.0 and 4,453.5 MiB over a 210K-token prompt alone, up to 4,622.6 MiB when
+other slots hold an 84K-token and a 2.3K-token prompt. Since `b83aeb575` such a graph failed, out of device memory
+(`Compute error` in the server): the slots were behind the compute buffers, and the address space behind the lent
+range had no size (it came from a device field nothing sets), so the larger buffers were asked whole from the memory
+the device had left. The same build served the 210K-token prompt until 2026-10-28, before that commit.
+
+With the slots first and the address space reserved: the 210K-token prompt alone at 1,944 tok/s; prompts of 2.3K, 84K,
+210K and 210K tokens in a row all served (1,835 and 1,880 tok/s for the last two, the server purging the other slots
+for room in the cache); decode 117.7 / 111.5 / 101.9 tok/s and follow-ups of 1.15 / 1.23 / 2.09 / 2.40 s after them,
+as before the change. A switch to large batches takes 26 ms, back 29 to 50 ms; placing the first slots again 29 to
+37 ms, once. Peak on the device 23,336 to 23,562 MiB.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the
