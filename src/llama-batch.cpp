@@ -263,6 +263,10 @@ bool llama_batch_allocr::init(
             pad.resize(n_tok, 0);
             pad[i] = 1;
         }
+        if (batch_inp.tokens[i].decision_group != 0) {
+            decision_group.resize(n_tok, 0);
+            decision_group[i] = batch_inp.tokens[i].decision_group;
+        }
     }
 
     //
@@ -358,6 +362,7 @@ bool llama_batch_allocr::init(
             /*.type         =*/ is_embd_vec.empty() ? nullptr : is_embd_vec.data(),
             /*.decision_order =*/ decision_order.empty() ? nullptr : decision_order.data(),
             /*.pad          =*/ pad.empty() ? nullptr : pad.data(),
+            /*.decision_group =*/ decision_group.empty() ? nullptr : decision_group.data(),
             /*.data         =*/ {},
         };
 
@@ -585,6 +590,7 @@ llama_ubatch llama_batch_allocr::ubatch_reserve(uint32_t n_seq_tokens, uint32_t 
         /*.type         =*/ nullptr,
         /*.decision_order =*/ nullptr,
         /*.pad          =*/ nullptr,
+        /*.decision_group =*/ nullptr,
         /*.data         =*/ std::move(udata),
     };
 
@@ -894,6 +900,7 @@ void llama_batch_allocr::clear() {
     output      .clear();
     decision_order.clear();
     pad.clear();
+    decision_group.clear();
 
     for (auto & cur : seq_pos) {
         cur.clear();
@@ -951,6 +958,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->type      .resize(mixed ? n_tokens : 0);
     udata->decision_order.resize(decision_order.empty() ? 0 : n_tokens);
     udata->pad.resize(pad.empty() ? 0 : n_tokens);
+    udata->decision_group.resize(decision_group.empty() ? 0 : n_tokens);
 
     udata->batch_idxs = idxs;
     udata->seq_id_data.reserve(n_tokens);
@@ -991,6 +999,9 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         if (!decision_order.empty()) {
             udata->decision_order[i] = decision_order[idxs[i]];
+        }
+        if (!decision_group.empty()) {
+            udata->decision_group[i] = decision_group[idxs[i]];
         }
 
         if (!pad.empty()) {
@@ -1043,6 +1054,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.type         =*/ mixed ? udata->type.data() : nullptr,
         /*.decision_order =*/ udata->decision_order.empty() ? nullptr : udata->decision_order.data(),
         /*.pad          =*/ udata->pad.empty() ? nullptr : udata->pad.data(),
+        /*.decision_group =*/ udata->decision_group.empty() ? nullptr : udata->decision_group.data(),
         /*.data         =*/ std::move(udata),
     };
 
@@ -1219,6 +1231,10 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
     // TODO: this probably should become a function of `llm_arch`
     if (hparams.lilicorr_candidate_topk > 0) {
         return hparams.n_embd_inp();
+    }
+    if (hparams.dspark_f_rnn) {
+        // Inkling2 DSpark rnn head: f_rnn on the anchor row, [uniform | 1/temp] on the draft rows
+        return hparams.n_embd;
     }
     return 0;
 }
@@ -1451,6 +1467,14 @@ bool llama_batch_ext::set_pad(int32_t idx, bool pad) {
     return true;
 }
 
+bool llama_batch_ext::set_decision_group(int32_t idx, int32_t group) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || group < 0) {
+        return false;
+    }
+    tokens[idx].decision_group = group;
+    return true;
+}
+
 // llama_batch_ext C API
 
 llama_batch_ext * llama_batch_ext_init(llama_context * ctx) {
@@ -1536,6 +1560,10 @@ bool llama_batch_ext_set_decision_order(llama_batch_ext * batch, int32_t idx, ll
 
 bool llama_batch_ext_set_pad(llama_batch_ext * batch, int32_t idx, bool pad) {
     return batch->set_pad(idx, pad);
+}
+
+bool llama_batch_ext_set_decision_group(llama_batch_ext * batch, int32_t idx, int32_t group) {
+    return batch->set_decision_group(idx, group);
 }
 
 // llama_batch_compat

@@ -82,6 +82,7 @@ and [prefill.md](prefill.md).
 | `LLAMA_SERVER_BALANCED_CHUNKS` | on | | split a long prompt into equal chunks |
 | `LLAMA_SERVER_CKPT_TAIL` | `n_ubatch` | 32 | the batch after the last checkpoint is 4 + this many tokens; 0: only the checkpoint 4 tokens before the end |
 | `LLAMA_SERVER_ONE_PASS` | on | on | a prompt runs past its checkpoints in one batch, the recurrent state kept at each (state marks) |
+| `LLAMA_RS_REPLAY` | off | | 1: the Qwen 3.5 family (qwen35, qwen35moe, qwen4exp) rolls back by upstream's replay (#31669) instead of snapshots; a replayed rollback keeps a single state group, so it has no state marks |
 | `LLAMA_SERVER_CKPT_TAIL_MAX` | off | 256 | that tail gets a batch of its own only after a batch of at most this many tokens; a longer prompt runs to its last 4 tokens at once |
 
 ## qwen4exp
@@ -144,8 +145,8 @@ New files: `src/llama-moe-host.{h,cpp}`, `ggml/src/ggml-cuda/moe-host.cu`, `ggml
 
 ## Commits
 
-Upstream base `f64a49819`, merged up to `39febd2ad` in `c1ebe7a83` (2026-10-28) and up to `8ca5a8008` in `68c0d290b`
-(2026-11-12). Merged pull requests: #30966
+Upstream base `f64a49819`, merged up to `39febd2ad` in `c1ebe7a83` (2026-10-28), up to `8ca5a8008` in `68c0d290b`
+(2026-11-12) and up to `115deee8e` (2026-11-28, see [upstreaming.md](upstreaming.md#rebase-and-dependencies)). Merged pull requests: #30966
 (`175c8336e`), #30815 (`f64d60f16`, includes #30640), #30448 (`a95a90a0d`), #30380 (`21fda432c`). Local commits, oldest
 first:
 

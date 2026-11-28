@@ -7,7 +7,25 @@ what was tried and dropped so that nobody repeats it.
 
 ### Rebase and dependencies
 
-- The branch merges upstream `master` (last on 2026-11-12, `8ca5a8008`), so the commit hashes below stay valid. Upstream
+- The branch merges upstream `master` (last on 2026-11-28, `115deee8e`; before that `8ca5a8008`), so the commit hashes
+  below stay valid. What the merge of 2026-11-28 changed for the branch:
+  - The MoE cache's graph code moved out of `llm_graph_context` into `llama_moe_cache::build_lookup` / `build_experts`
+    (#32157); host mode posts its request around them in `build_moe_ffn`, and a layer with weight or input scales
+    (#32669) stays out of host mode, as one with biases does. The slot map reads the experts per token from the lookup
+    (#33133), which the branch's plan takes too.
+  - The tensor-core flash attention takes its K/V types as template parameters (#32901): the branch's in-place loaders
+    of a q5_1 / q8_0 cache are the instances with `type_K == type_V`, whose rows are addressed in bytes, and its kv_rows
+    instances (`use_rows`) are what upstream calls `KV_indirection`, chosen per kernel instead of on Turing and newer
+    for every kernel. The K/V block rotation of #32407 runs with multi-stage loading only, so never for a quantized
+    cache.
+  - Upstream rolls the Qwen 3.5 family back by replay (#31669). The branch keeps the snapshots for it unless
+    `LLAMA_RS_REPLAY=1`, as its state marks live in the snapshot groups.
+  - `llama-memory-hybrid-idx.cpp` keeps the branch's k-pool layout update: upstream's prefix kept over an edit
+    (#32137) does the same as the branch's, and its scoring of the ubatch sequences' pools only (#32519) is not taken.
+  - The fusion code moved to `ggml-cuda/fusion.cu` (#33087), with the branch's amax fusion and the zeroed rows of
+    negative ids after the fused gate/up/GLU kernels. Upstream's row reduction of `POOL_1D` (same job) replaced the
+    branch's.
+- Upstream
   now has #30640, #30965 and #31243 (the k-pool selection built over the cache cells, whatever the kq_mask shape): the
   branch builds its selection the same way and adds the query chunks of #30815's earlier version. #30815 (open) has
   since moved the chunks into code shared with glm5-next: resolve against it once it lands.
