@@ -995,13 +995,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (Q->ne[0] != 128 && !(Q->ne[0] == 64 && logit_softcap == 0.0f)) {
             return BEST_FATTN_KERNEL_NONE;
         }
+        // use the mma kernel where it is used without the bias; on Volta odd GQA ratios do not pack Q heads
+        const bool mma_ok = logit_softcap == 0.0f && !kv_rows && gqa_opt_applies && (cc != GGML_CUDA_CC_VOLTA || gqa_ratio % 2 == 0) &&
+                ggml_cuda_get_best_fattn_kernel(device, dst, false) == BEST_FATTN_KERNEL_MMA_F16;
+        // one token with an unquantized cache: the mma kernel packs the Q heads of a K/V head and reads that head once,
+        // the vec kernel reads it once per Q head (a quantized cache would be converted whole for the mma kernel)
+        if (mma_ok && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+            return BEST_FATTN_KERNEL_MMA_F16;
+        }
         if (logit_softcap == 0.0f && Q->ne[1] == 1 && n_kv % FATTN_KQ_STRIDE == 0 &&
                 ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        // use the mma kernel where it is used without the bias; on Volta odd GQA ratios do not pack Q heads
-        if (logit_softcap == 0.0f && !kv_rows && gqa_opt_applies && (cc != GGML_CUDA_CC_VOLTA || gqa_ratio % 2 == 0) &&
-                ggml_cuda_get_best_fattn_kernel(device, dst, false) == BEST_FATTN_KERNEL_MMA_F16) {
+        if (mma_ok) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
         return BEST_FATTN_KERNEL_TILE;

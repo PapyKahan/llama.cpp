@@ -1910,9 +1910,18 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
     }
+    // a run of tokens per thread: the whole sequence when cur is updated in place or the sequence is short
+    const int64_t run = cur_in_place || Ts <= 8 ? Ts : 1;
+
+    // the state updated in place: past is the cell's first slot with the same layout, so the thread of a channel and a
+    // sequence reads its K - 1 columns before it writes them, and no other thread touches them; that needs the whole
+    // sequence in one run, since another run of the sequence would write the state its first run reads
+    const bool state_in_place = run == Ts && past->data == cell->data &&
+        past->nb[1]/(int64_t) sizeof(float) == ch_s && past->nb[2]/(int64_t) sizeof(float) == seq_s;
+
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
-            if (src && ggml_cuda_tensors_overlap(t, src)) {
+            if (src && !(t == cell && src == past && state_in_place) && ggml_cuda_tensors_overlap(t, src)) {
                 return 0;
             }
         }
@@ -1937,7 +1946,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.state_ch_s   = ch_s;
     args.state_seq_s  = seq_s;
     args.kw           = kw;
-    args.run          = cur_in_place || Ts <= 8 ? Ts : 1;
+    args.run          = run;
     args.C            = C;
     args.K            = K;
     args.Ts           = Ts;

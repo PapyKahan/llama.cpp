@@ -191,6 +191,8 @@ static __global__ void depth_mix_f32(
 
     ggml_cuda_pdl_sync();
 
+    // unrolled so the loads of several columns are in flight; each thread keeps its order of additions
+#pragma unroll 4
     for (int i = tid; i < n; i += block_size) {
         const float qi = qv[i];
 #pragma unroll
@@ -255,6 +257,8 @@ static __global__ void depth_mix_f32(
     }
     p_cur *= inv*sc;
 
+    // unrolled so the loads of several columns are in flight; each thread keeps its order of additions
+#pragma unroll 4
     for (int i = tid; i < n; i += block_size) {
         float o = 0.0f;
 #pragma unroll
