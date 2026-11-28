@@ -1482,10 +1482,13 @@ struct llama_moe_cache::impl : public llama_moe_host::listener {
         for (const group & g : groups) {
             for (int32_t il : g.layers) {
                 const llama_layer & ly = model.layers[il];
+                // no weight or input scale on the experts (llama_weight_scales)
+                bool unscaled = true;
+                for (const ggml_tensor * w : { ly.ffn_gate_exps, ly.ffn_up_exps, ly.ffn_down_exps }) {
+                    unscaled = unscaled && (w == nullptr || (model.w_scales.get(w) == nullptr && model.w_scales.get_input(w) == nullptr));
+                }
                 const bool plain = ly.ffn_gate_up_exps == nullptr && ly.ffn_gate_exps_b == nullptr && ly.ffn_up_exps_b == nullptr &&
-                    ly.ffn_down_exps_b == nullptr && ly.ffn_gate_exps_s == nullptr && ly.ffn_up_exps_s == nullptr &&
-                    ly.ffn_down_exps_s == nullptr && ly.ffn_gate_exps_in_s == nullptr && ly.ffn_up_exps_in_s == nullptr &&
-                    ly.ffn_down_exps_in_s == nullptr;
+                    ly.ffn_down_exps_b == nullptr && unscaled;
                 const llama_moe_host::layer l = { ly.ffn_gate_exps, ly.ffn_up_exps, ly.ffn_down_exps, 0.0f };
                 if (!plain || (other_clamp && hp.swiglu_clamp_exp[il] > 1e-6f) || ly.ffn_gate_exps == nullptr ||
                     !llama_moe_host::supported(l, ly.ffn_gate_exps->ne[0], ly.ffn_gate_exps->ne[1])) {
