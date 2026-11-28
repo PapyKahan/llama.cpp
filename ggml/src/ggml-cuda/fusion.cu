@@ -1958,8 +1958,66 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     return n - 1;
 }
 
+// relative-position table: PAD(w, one zero column at the end) -> MUL_MAT(pad, r) -> RESHAPE(sinks) -> SUB(product, sinks)
+static int ggml_cuda_try_fuse_rel_table(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_SUB };
+    constexpr int n = sizeof(ops)/sizeof(ops[0]);
+
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+    for (int k = 0; k < n; ++k) {
+        if (cgraph->nodes[i + k]->op != ops[k]) {
+            return 0;
+        }
+    }
+
+    ggml_tensor ** nd = cgraph->nodes + i;
+
+    const ggml_tensor * pad   = nd[0];
+    const ggml_tensor * mm    = nd[1];
+    const ggml_tensor * rs    = nd[2];
+    const ggml_tensor * sub   = nd[3];
+    const ggml_tensor * w     = pad->src[0];
+    const ggml_tensor * r     = mm->src[1];
+    const ggml_tensor * sinks = rs->src[0];
+
+    // only a pad of the columns at their end, not circular
+    for (int p = 0; p < 9; ++p) {
+        if (p != 3 && ggml_get_op_params_i32(pad, p) != 0) {
+            return 0;
+        }
+    }
+    if (ggml_get_op_params_i32(pad, 3) < 1 || mm->src[0] != pad || sub->src[0] != mm || sub->src[1] != rs) {
+        return 0;
+    }
+    if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        r->type != GGML_TYPE_F32 || r->nb[0] != sizeof(float) || r->ne[3] != 1 || r->ne[0] != w->ne[0] ||
+        sinks->type != GGML_TYPE_F32 || sinks->nb[0] != sizeof(float) || sinks->ne[0] != r->ne[1] || sinks->ne[1] != r->ne[2] ||
+        sinks->ne[2] != 1 || sinks->ne[3] != 1 || rs->ne[0] != 1 || rs->ne[1] != r->ne[1] || rs->ne[2] != r->ne[2] ||
+        mm->type != GGML_TYPE_F32 || sub->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub) || !ggml_are_same_shape(mm, sub) ||
+        sub->ne[0] != pad->ne[1] || sub->ne[1] != r->ne[1] || sub->ne[2] != r->ne[2] || sub->ne[3] != 1 ||
+        r->ne[1] > 65535 || r->ne[2] > 65535) {
+        return 0;
+    }
+
+    // the reshape is a view of the sinks, a node outside the group, so it is not part of the subgraph check
+    const int     idxs[]    = { i, i + 1, i + 3 };
+    const ggml_op ops_ext[] = { ops[0], ops[1], ops[3] };
+    const int     out       = i + n - 1;
+    if (ggml_node_get_use_count(cgraph, i + 2) != 1 || !ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops_ext, &out, 1) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_op_rel_table(*cuda_ctx, w, r, sinks, nd[3]);
+    return n - 1;
+}
+
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     switch (cgraph->nodes[i]->op) {
+        case GGML_OP_PAD:
+            return ggml_cuda_try_fuse_rel_table(cuda_ctx, cgraph, i);
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
                 return n;

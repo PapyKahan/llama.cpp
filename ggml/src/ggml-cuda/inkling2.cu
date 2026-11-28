@@ -51,6 +51,55 @@ void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate
             s[0], b[0], s[1], b[1], s[2], b[2], s[3], b[3]);
 }
 
+// one thread per (bias column, head, token): the dot product of the column of w with r over the rows, a zero past the
+// columns of w (the pad), minus the sink of the head
+static __global__ void rel_table_f32(
+        const float * w, const float * r, const float * sinks, float * dst, const int n_rel, const int n_ext,
+        const int n_col, const int n_head, const int64_t r_s1, const int64_t r_s2, const int64_t s_s1) {
+    ggml_cuda_pdl_lc();
+    const int e = blockIdx.x*blockDim.x + threadIdx.x;
+    const int h = blockIdx.y;
+    const int t = blockIdx.z;
+
+    ggml_cuda_pdl_sync();
+    if (e >= n_col) {
+        return;
+    }
+
+    float v = 0.0f;
+    if (e < n_ext) {
+        const float * we = w + (int64_t) e*n_rel;
+        const float * rh = r + t*r_s2 + h*r_s1;
+        for (int k = 0; k < n_rel; ++k) {
+            v += we[k]*rh[k];
+        }
+    }
+    dst[((int64_t) t*n_head + h)*n_col + e] = v - sinks[t*s_s1 + h];
+}
+
+void ggml_cuda_op_rel_table(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r,
+        const ggml_tensor * sinks, ggml_tensor * dst) {
+    GGML_ASSERT(w->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && sinks->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(w) && r->nb[0] == sizeof(float) && sinks->nb[0] == sizeof(float) && ggml_is_contiguous(dst));
+
+    const int64_t n_rel  = w->ne[0];
+    const int64_t n_ext  = w->ne[1];
+    const int64_t n_col  = dst->ne[0];
+    const int64_t n_head = dst->ne[1];
+    const int64_t T      = dst->ne[2];
+
+    GGML_ASSERT(r->ne[0] == n_rel && r->ne[1] == n_head && r->ne[2] == T && n_col > n_ext && n_head <= 65535 && T <= 65535);
+
+    const int  block_size = 256;
+    const dim3 grid((n_col + block_size - 1)/block_size, n_head, T);
+
+    const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(rel_table_f32, params,
+            (const float *) w->data, (const float *) r->data, (const float *) sinks->data, (float *) dst->data,
+            (int) n_rel, (int) n_ext, (int) n_col, (int) n_head,
+            (int64_t) (r->nb[1]/sizeof(float)), (int64_t) (r->nb[2]/sizeof(float)), (int64_t) (sinks->nb[1]/sizeof(float)));
+}
+
 // one thread per (channel, run of tokens of one sequence). the last K columns of x stay in registers, right-aligned in
 // M = GGML_CUDA_SHORT_CONV_MAX_K slots with zero weights in front, so K needs no template and the sums keep their order.
 // a thread reads cur at a token before it writes dst there and never again, so dst may be cur itself when a thread has

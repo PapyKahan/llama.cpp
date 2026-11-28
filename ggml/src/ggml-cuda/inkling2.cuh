@@ -15,6 +15,11 @@
 void ggml_cuda_op_situ(ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
         const float * s, const float * b, ggml_tensor * dst);
 
+// relative-position table: dst[e, h, t] = (e < n_ext ? sum_k w[k, e]*r[k, h, t] : 0) - sinks[h, t], the PAD (one zero
+// column after w), MUL_MAT and SUB of the graph; dst has n_ext + 1 or more columns
+void ggml_cuda_op_rel_table(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * r,
+        const ggml_tensor * sinks, ggml_tensor * dst);
+
 // causal short conv: x = [past; cur^T], y = conv(x, w) (+ input-dependent taps per head), dst = s*(cur + y) + b (+ res)
 // the K - 1 columns of x that end at token Ts - 1 - slot are the conv state of slot, for the last kw slots (kw = 1 without rollback)
 // each thread does `run` tokens of a sequence in order, run == Ts lets dst be cur
