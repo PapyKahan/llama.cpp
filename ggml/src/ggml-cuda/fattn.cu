@@ -408,7 +408,9 @@ static bool ggml_cuda_fattn_mma_f16_direct_kv(const ggml_tensor * dst) {
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
     // the quantized tile loaders read the cells in place, not through kv_rows
-    if (!on || dst->src[5] != nullptr || K->type != V->type || (K->type != GGML_TYPE_Q5_1 && K->type != GGML_TYPE_Q8_0) || Q->ne[1] > 16) {
+    // only the combinations the build compiles (GGML_CUDA_FA_QUANTS)
+    const bool compiled = (K->type == GGML_TYPE_Q5_1 && GGML_CUDA_FA_Q5_1_Q5_1) || (K->type == GGML_TYPE_Q8_0 && GGML_CUDA_FA_Q8_0_Q8_0);
+    if (!on || dst->src[5] != nullptr || K->type != V->type || !compiled || Q->ne[1] > 16) {
         return false;
     }
     if (K->ne[0] == 320 && V->ne[0] == 256) {
@@ -429,6 +431,21 @@ static bool ggml_cuda_fattn_mma_f16_direct_kv(const ggml_tensor * dst) {
         }
     }
     return use_gqa_opt && Q->ne[2] / K->ne[2] > 4;
+}
+
+// a case of the cache read in place, for the K/V type of dst (see ggml_cuda_fattn_mma_f16_direct_kv)
+template <int DKQ, int DV, int ncols1, int ncols2>
+static void ggml_cuda_fattn_mma_f16_direct_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[1]->type == GGML_TYPE_Q5_1) {
+        if constexpr (GGML_CUDA_FA_Q5_1_Q5_1) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
+            return;
+        }
+    } else if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
+        ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, ncols1, ncols2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        return;
+    }
+    GGML_ABORT("fatal error");
 }
 
 template <int DKQ, int DV, int ncols2, ggml_type type_K, ggml_type type_V>
@@ -611,26 +628,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
             GGML_ASSERT(V->ne[0] == 256);
             if (ggml_cuda_fattn_mma_f16_direct_kv(dst)) {
                 // the ncols1 choice of the switch for ncols2 = 8, with the cache read in place
-                if (K->type == GGML_TYPE_Q5_1) {
-                    if (Q->ne[1] <= 1) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 8, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
-                    } else if (Q->ne[1] <= 2) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 2, 8, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
-                    } else if (Q->ne[1] <= 4) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 4, 8, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
-                    } else {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
-                    }
+                if (Q->ne[1] <= 1) {
+                    ggml_cuda_fattn_mma_f16_direct_case<256, 256, 1, 8>(ctx, dst);
+                } else if (Q->ne[1] <= 2) {
+                    ggml_cuda_fattn_mma_f16_direct_case<256, 256, 2, 8>(ctx, dst);
+                } else if (Q->ne[1] <= 4) {
+                    ggml_cuda_fattn_mma_f16_direct_case<256, 256, 4, 8>(ctx, dst);
                 } else {
-                    if (Q->ne[1] <= 1) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                    } else if (Q->ne[1] <= 2) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 2, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                    } else if (Q->ne[1] <= 4) {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 4, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                    } else {
-                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                    }
+                    ggml_cuda_fattn_mma_f16_direct_case<256, 256, 8, 8>(ctx, dst);
                 }
                 break;
             }
@@ -651,18 +656,10 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
 
                 if (ggml_cuda_fattn_mma_f16_direct_kv(dst)) {
                     // the ncols1 choice of the switch for ncols2 = 32, with the cache read in place
-                    if (K->type == GGML_TYPE_Q5_1) {
-                        if (Q->ne[1] <= 1) {
-                            ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 1, 32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
-                        } else {
-                            ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 2, 32, GGML_TYPE_Q5_1, GGML_TYPE_Q5_1>(ctx, dst);
-                        }
+                    if (Q->ne[1] <= 1) {
+                        ggml_cuda_fattn_mma_f16_direct_case<320, 256, 1, 32>(ctx, dst);
                     } else {
-                        if (Q->ne[1] <= 1) {
-                            ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 1, 32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                        } else {
-                            ggml_cuda_flash_attn_ext_mma_f16_case<320, 256, 2, 32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-                        }
+                        ggml_cuda_fattn_mma_f16_direct_case<320, 256, 2, 32>(ctx, dst);
                     }
                     break;
                 }
