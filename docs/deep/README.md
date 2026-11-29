@@ -17,6 +17,9 @@ upstream pull requests and about fifty commits of its own, named `local: ...`. T
 basis for upstream pull requests once the work listed in [upstreaming.md](upstreaming.md) is done. Nothing here is
 specific to the machine except the measurements; several parts are specific to `qwen4exp` and say so. The expert offload
 and the drafter also run Ornith-1.5-122B, a `qwen35moe` model (see [measurements.md](measurements.md#ornith-15-122b)).
+The branch also carries #33193 (Inkling's relative-position bias in the tensor-core flash-attention kernel) and CUDA
+decode work for Inkling-2-Mini (`inkling2_loop`), which runs whole on the 3090 (see
+[measurements.md](measurements.md#inkling-2-mini-decode)).
 
 ## Where it stands
 

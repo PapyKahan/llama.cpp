@@ -565,6 +565,74 @@ for room in the cache); decode 117.7 / 111.5 / 101.9 tok/s and follow-ups of 1.1
 as before the change. A switch to large batches takes 26 ms, back 29 to 50 ms; placing the first slots again 29 to
 37 ms, once. Peak on the device 23,336 to 23,562 MiB.
 
+### The merge of upstream 115deee8e
+
+2026-11-29, the merged build (`a8a972dd7`, with #33193 and the Inkling commits) against the build before it
+(`8609a3d`), each model with its profile's command as served (unified q5_1 KV, host mode, cache phases, drafter), one
+server per build.
+
+Numerics, mean KLD on wikitext (6 × 512 tokens) against the logits of the build before at ubatch 512:
+
+| | Mistral-Small-4 | Ornith | Flash-Next |
+|---|---|---|---|
+| ubatch 512: merged | 0.064 | 0.015 | 0.023 |
+| ubatch 512: before, again | 0.060 | 0.014 | 0.017 |
+| 4-token batches: merged | 0.0813 | 0.016 | 0.027 |
+| 4-token batches: before | 0.0813 | 0.016 | 0.026 |
+
+512-token batches no longer repeat themselves: the host's share of a large batch (`--moe-cache-cpu-share`) follows the
+timings. Mistral-Small-4's 4-token batches are bit-identical between the two builds.
+
+Decode in tok/s (greedy, 600 tokens; code, chat and a 7K-token summary twice each, then a 108K-token prompt), before →
+merged:
+
+| | code | chat | 7K summary | 108K | prefill at 108K |
+|---|---|---|---|---|---|
+| Flash-Next | 103 / 103 → 113 / 111 | 100 / 97 → 103 / 107 | 100 / 116 → 107 / 119 | 98 → 98 | 1,852 → 2,061 |
+| Ornith | 58 / 56 → 55 / 56 | 53 / 53 → 55 / 54 | 45 / 49 → 49 / 53 | 47 → 48 | 1,445 → 1,534 |
+| Mistral-Small-4 | 60 / 63 → 61 / 66 | 53 / 56 → 55 / 54 | 54 / 55 → 52 / 57 | see below | 873 → 873 |
+
+Mistral-Small-4 at 108K over four more servers, builds alternated, two prompts each: before 53.3 / 55.2 / 53.2 / 46.4,
+merged 52.9 / 53.0 / 48.0 / 54.0 tok/s; prefill 873 to 880 against 865 to 874 tok/s.
+
+Follow-ups (+100 / +300 / +1000 / +3000 tokens after a 6K-token turn, time to the first token), before → merged:
+Flash-Next 1.48 / 1.56 / 2.03 / 3.53 → 1.49 / 1.55 / 1.93 / 3.37 s, Ornith 2.28 / 1.98 / 2.60 / 3.59 → 2.24 / 2.02 /
+2.60 / 3.83 s, Mistral-Small-4 1.35 / 1.98 / 2.64 / 3.45 → 1.44 / 2.10 / 2.67 / 3.36 s; every turn read only its new
+tokens. Peak on the 3090 within 40 MiB of the build before. Swift 1.5 and the Heretic Mistral-Small-4 on the merged
+build: they load, answer and serve their follow-ups from the cache.
+
+### Inkling-2-Mini decode
+
+2026-11-28 and 29, Inkling-2-Mini (`inkling2_loop`) in ISTA-DASLab's GSQ-RCO IQ3_S (11.43 GB) on the 3090 alone, 262,144
+cells, the model's DSpark drafter (Q8_0) on the same card drafting 3 tokens; greedy, 600 tokens, decode in tok/s.
+
+| | code | chat | 7K summary | 108K | 218K |
+|---|---|---|---|---|---|
+| upstream `115deee8e` + #33193, q8_0 cache, no draft | 86 | 86 | 81 | 58 | 43 |
+| `deep`, f16 cache, no draft | 101 | 100 | 95 | 68 | 52 |
+| upstream `115deee8e` + #33193, q8_0 cache, DSpark | 105–112 | 91–92 | 111–114 | 80 | 74 |
+| `deep`, f16 cache, DSpark | 120–121 | 96 | 116–119 | 118 | 106 |
+| maya-ik2 v1.1.83, Unsloth UD-Q4_K_XL, FP8 cache, DSpark | 119–174 | 122–139 | 152–174 | 134 | 180 |
+
+What each part gave:
+
+- an f16 cache instead of q8_0: over a quantized cache the tensor-core flash-attention kernel (a draft's verification,
+  prompts) first converts the whole cache to F16, at each of the 8 full-attention layer visits of a token; with the
+  drafter 80 → 118 tok/s at 108K. 22.0 GB on the card at 262K with the drafter;
+- one token over an unquantized cache on the tensor-core kernel: the vector kernel reads the K/V head once per Q head
+  (3 of them); without the drafter 58 → 61 tok/s at 108K, 43 → 48 at 218K, neutral with it;
+- the fused short conv updating the conv state in place: it never ran in decode, the state it reads and the one it
+  writes being the same cells; about 2,400 → 1,580 kernels per token, 85 → 95 tok/s, bit-exact;
+- the loads of `depth_mix` unrolled: +4 %, bit-exact;
+- the relative-position table (its pad, product and sink subtraction) in one kernel: +1.6 to 2 %, bit-exact.
+
+A draft of 2 tokens: chat 109 to 110, 7K summary 121, code 114, 108K 111 tok/s; 4 tokens is slower on all. The drafter's
+step costs about 22 ms per verification, its experts 7.1 ms of it, about 3.2 times a single token's.
+
+As served (three slots on a unified cache, vision projector on the 3070 Ti): 22.4 GB on the 3090, 0.9 GB on the 3070
+Ti; code 117 to 120, chat 96, 7K summary 122 to 128, 108K 96 (draft acceptance 0.57 on that answer against 0.75), 218K
+102 tok/s.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the
