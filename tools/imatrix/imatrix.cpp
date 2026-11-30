@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -557,6 +559,49 @@ static int32_t rows_to_chunks(int64_t n_rows, int32_t chunk_size) {
     return (int32_t) ((n_rows + chunk_size / 2) / chunk_size);
 }
 
+// IMATRIX_DUMP_DIR: the inputs of the matrices whose names match IMATRIX_DUMP_RE (default: every one collected)
+// appended as BF16 rows to <dir>/<name>.x, [rows, ne0], and for an indirect product the expert ids of each token to
+// <dir>/<name>.ids, [tokens, n_expert_used] int32, its rows [tokens, ne1, ne0] (ne1 1 when the input is broadcast)
+static void dump_inputs(const ggml_tensor * t, const std::string & wname, const char * data) {
+    static const char * dir = getenv("IMATRIX_DUMP_DIR");
+    static const std::regex re(getenv("IMATRIX_DUMP_RE") ? getenv("IMATRIX_DUMP_RE") : ".*");
+    static std::map<std::string, std::pair<FILE *, FILE *>> files;
+    if (!dir || !std::regex_search(wname, re)) {
+        return;
+    }
+    const ggml_tensor * src1 = t->src[1];
+    auto & f = files[wname];
+    if (!f.first) {
+        f.first = fopen((std::string(dir) + "/" + wname + ".x").c_str(), "ab");
+        if (t->op == GGML_OP_MUL_MAT_ID) {
+            f.second = fopen((std::string(dir) + "/" + wname + ".ids").c_str(), "ab");
+        }
+        GGML_ASSERT(f.first && (t->op != GGML_OP_MUL_MAT_ID || f.second));
+    }
+    const int64_t ne0 = src1->ne[0];
+    std::vector<ggml_bf16_t> row(ne0);
+    for (int64_t i3 = 0; i3 < src1->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src1->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < src1->ne[1]; ++i1) {
+                ggml_fp32_to_bf16_row((const float *) (data + i1*src1->nb[1] + i2*src1->nb[2] + i3*src1->nb[3]), row.data(), ne0);
+                fwrite(row.data(), sizeof(ggml_bf16_t), ne0, f.first);
+            }
+        }
+    }
+    if (t->op == GGML_OP_MUL_MAT_ID) {
+        const ggml_tensor * ids = t->src[2];
+        std::vector<char> buf(ggml_nbytes(ids));
+        ggml_backend_tensor_get(ids, buf.data(), 0, buf.size());
+        std::vector<int32_t> tok(ids->ne[0]);
+        for (int64_t r = 0; r < ids->ne[1]; ++r) {
+            for (int64_t k = 0; k < ids->ne[0]; ++k) {
+                tok[k] = *(const int32_t *) (buf.data() + r*ids->nb[1] + k*ids->nb[0]);
+            }
+            fwrite(tok.data(), sizeof(int32_t), tok.size(), f.second);
+        }
+    }
+}
+
 bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * user_data) {
     GGML_UNUSED(user_data);
 
@@ -593,6 +638,8 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
+
+    dump_inputs(t, wname, data);
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
     // ref: https://github.com/ggml-org/llama.cpp/pull/6387
