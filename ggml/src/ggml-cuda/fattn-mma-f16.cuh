@@ -719,7 +719,7 @@ template<int ncols1, int ncols2, int nwarps, int nbatch_fa>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_mask_bias(
         const half * const __restrict__ mask_h, float * const __restrict__ tile_bias,
         const int stride_mask, const int k_VKQ_0, const int j0, const uint3 ne01,
-        const fattn_indexed_bias bias, const int nheads) {
+        const fattn_bias_indexed bias, const int nheads) {
     constexpr int warp_size     = ggml_cuda_get_physical_warp_size();
     constexpr int npairs        = nbatch_fa/2;
     constexpr int rows_per_pass = nwarps*warp_size/npairs;
@@ -741,7 +741,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask_bias(
 
         // Element loads: the mask and index tensors can be views with only element alignment.
         const half    * const mask_j = mask_h       + int64_t(j_vram)*stride_mask + k_VKQ_0 + i;
-        const int32_t * const bins_j = bias.indices + int64_t(j_vram)*bias.n_keys + k_VKQ_0 + i;
+        const int32_t * const bins_j = bias.bias_idxs + int64_t(j_vram)*bias.n_keys + k_VKQ_0 + i;
         const float2 mf = make_float2(__half2float(mask_j[0]), __half2float(mask_j[1]));
         const int2   b2 = make_int2(bins_j[0], bins_j[1]);
 
@@ -749,7 +749,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask_bias(
         for (int c = 0; c < ncols2; ++c) {
             float2 r = mf;
             if (c < nheads) {
-                const float * table = bias.table + int64_t(j_vram)*bias.query_stride + int64_t(c)*n_bins;
+                const float * table = bias.bias + int64_t(j_vram)*bias.query_stride + int64_t(c)*n_bins;
                 // Far keys share the last bin, read it once per row.
                 const float far = table[bin_last];
                 if (b2.x == bin_last) {
@@ -824,7 +824,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const int kb0_next,
         const int k_VKQ_sup,
         const bool prefetch_next, // whether the next tile's data is to be prefetched (there is one)
-        const fattn_indexed_bias bias,
+        const fattn_bias_indexed bias,
         const int bias_nheads) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     constexpr int  warp_size       = ggml_cuda_get_physical_warp_size();
@@ -1093,7 +1093,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                     // With the indexed bias tile_mask has one row per KQ column.
                     const int j = ((threadIdx.y / np)*cols_per_warp + T_C_KQ::get_i(l)) / (indexed_bias ? 1 : ncols2);
 
-                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += flash_attn_ext_f16_get_mask<nbatch_fa, indexed_bias>(tile_mask_cur, j, i);
+                    KQ_C[i00/(np*T_C_KQ::J)].x[l] += slope*flash_attn_ext_f16_get_mask<nbatch_fa, indexed_bias>(tile_mask_cur, j, i);
                 }
 #else
 #pragma unroll
@@ -1541,7 +1541,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const int kb0_start,
         const int kb0_stop,
         const int kb0_max,
-        const fattn_indexed_bias bias,
+        const fattn_bias_indexed bias,
         const int bias_nheads) {
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     //In this kernel Q, K, V are matrices while i, j, k are matrix indices.
@@ -2294,7 +2294,7 @@ static __global__ void flash_attn_ext_f16(
                             const int32_t s21,  const int32_t s22,  const int64_t s23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
                             const int32_t s31,  const int64_t s32,  const int64_t s33,
-        const fattn_indexed_bias bias) {
+        const fattn_bias_indexed bias) {
     ggml_cuda_pdl_sync(); // TODO optimize placement
 #if defined(FLASH_ATTN_AVAILABLE) && (defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE))
     using T_K = decltype(ggml_cuda_fattn_kv_dtype<type_K>());
@@ -2343,7 +2343,7 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
-    if (ncols1*ncols2 < 16 || ncols2 == 1 || DKQ > 256) {
+    if (ncols1*ncols2 < 16 || DKQ > 256) {
         NO_DEVICE_CODE;
         return;
     }
@@ -2425,7 +2425,7 @@ static __global__ void flash_attn_ext_f16(
                                   use_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
-        const fattn_indexed_bias bias_head = indexed_bias ? bias.for_head(int64_t(sequence)*ne01.z, zt_Q) : bias;
+        const fattn_bias_indexed bias_head = indexed_bias ? bias.for_head(int64_t(sequence)*ne01.z, zt_Q) : bias;
         const int bias_nheads = gqa_ratio - zt_gqa*ncols2;
 
         // With rotation kb0_stop is not cut, process_tile skips the fully masked K/V blocks >= kb0_max.
@@ -2481,7 +2481,7 @@ static __global__ void flash_attn_ext_f16(
                               use_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
 
     const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
-    const fattn_indexed_bias bias_head = indexed_bias ? bias.for_head(int64_t(sequence)*ne01.z, zt_Q) : bias;
+    const fattn_bias_indexed bias_head = indexed_bias ? bias.for_head(int64_t(sequence)*ne01.z, zt_Q) : bias;
     const int bias_nheads = gqa_ratio - zt_gqa*ncols2;
 
     if (use_sparse) {
@@ -2579,7 +2579,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_v(ggml_backend_cuda_context & 
     const bool use_rows = dst->src[5] != nullptr;
     GGML_ASSERT(type_KV == GGML_TYPE_F16 || !use_rows);
 
-    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {
+    if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
         if constexpr ((DKQ == 64 || DKQ == 128) && DV == DKQ && ncols2 >= 2 && type_KV == GGML_TYPE_F16) {
             GGML_ASSERT(logit_softcap == 0.0f && !use_rows);
             fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, false, V_is_K_view, false, type_K, type_V, false, true>;

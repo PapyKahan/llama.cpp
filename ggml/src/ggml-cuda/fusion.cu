@@ -176,7 +176,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     }
 
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat_id
-    if (tensor->op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_use_mmq_few(src0, src1, tensor->src[2], cc)) {
+    if (tensor->op == GGML_OP_MUL_MAT_ID && ggml_cuda_should_use_mmq_few(src0, src1, tensor->src[2], tensor, cc)) {
         return false;
     }
 
@@ -296,7 +296,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const int64_t nchannels = is_id ? x_up->ne[2] : y->ne[2]*y->ne[3];
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
-    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, cc)) {
+    if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
         return false;
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
@@ -1905,23 +1905,25 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     // and cur at a token right before it writes dst there, so dst may be either of them in place when one thread has
     // the whole sequence; any other overlap is rejected
     const bool cur_in_place = cur->data == dst->data;
+    // one thread runs the whole sequence of a channel, so it reads all its inputs before it writes any output
+    const bool one_run      = cur_in_place || Ts <= 8;
+    // with the recurrent states read in place from the cache, past is the cell itself: a thread reads the K - 1 past
+    // values of its channel into registers before it stores the new ones at the same addresses, so the exact alias is
+    // safe when one thread has the whole sequence; with rollback slots (kw > 1) past is slot 0, and the other slots
+    // lie in other slot groups of the state, out of the past of any thread
+    const bool past_is_cell = one_run && past->data == cell->data &&
+        past->nb[1] == (size_t) ch_s*sizeof(float) && past->nb[2] == (size_t) seq_s*sizeof(float);
     if ((cur_in_place && Ts > 64) || (!cur_in_place && ggml_cuda_tensors_overlap(cur, dst)) ||
         (resid && resid->data != dst->data && ggml_cuda_tensors_overlap(resid, dst)) ||
         ggml_cuda_tensors_overlap(cell, dst) || (resid && ggml_cuda_tensors_overlap(resid, cell))) {
         return 0;
     }
-    // a run of tokens per thread: the whole sequence when cur is updated in place or the sequence is short
-    const int64_t run = cur_in_place || Ts <= 8 ? Ts : 1;
-
-    // the state updated in place: past is the cell's first slot with the same layout, so the thread of a channel and a
-    // sequence reads its K - 1 columns before it writes them, and no other thread touches them; that needs the whole
-    // sequence in one run, since another run of the sequence would write the state its first run reads
-    const bool state_in_place = run == Ts && past->data == cell->data &&
-        past->nb[1]/(int64_t) sizeof(float) == ch_s && past->nb[2]/(int64_t) sizeof(float) == seq_s;
-
     for (const ggml_tensor * t : { cell, (const ggml_tensor *) dst }) {
         for (const ggml_tensor * src : { past, w, dyn }) {
-            if (src && !(t == cell && src == past && state_in_place) && ggml_cuda_tensors_overlap(t, src)) {
+            if (t == cell && src == past && past_is_cell) {
+                continue;
+            }
+            if (src && ggml_cuda_tensors_overlap(t, src)) {
                 return 0;
             }
         }
@@ -1946,7 +1948,7 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.state_ch_s   = ch_s;
     args.state_seq_s  = seq_s;
     args.kw           = kw;
-    args.run          = run;
+    args.run          = one_run ? Ts : 1;
     args.C            = C;
     args.K            = K;
     args.Ts           = Ts;
