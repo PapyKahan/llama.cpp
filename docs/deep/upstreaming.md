@@ -7,8 +7,18 @@ what was tried and dropped so that nobody repeats it.
 
 ### Rebase and dependencies
 
-- The branch merges upstream `master` (last on 2026-11-28, `115deee8e`; before that `8ca5a8008`), so the commit hashes
-  below stay valid. What the merge of 2026-11-28 changed for the branch:
+- The branch merges upstream `master` (last on 2026-12-04, `72a780e6a`; before that `115deee8e` and `8ca5a8008`), so
+  the commit hashes below stay valid. What the merge of 2026-12-04 changed for the branch:
+  - Upstream's decision API (#33305) replaces `decision_order` / `decision_group` with `span` / `span_type` /
+    `attn_scope`; the branch's `pad` entries follow them, and `llama_batch_ext_set_pad` and `llama_prefetch_token` stay.
+  - The flash-attention bias API is renamed (#33178: `fattn_bias_indexed`, `bias` / `bias_idxs`). The branch's biased
+    single token on the tensor-core kernel and its node order for the one-kernel relative table keep their job under
+    the new names; the compact sparse path converts only the listed `kv_rows` rows (#33427).
+  - Upstream's in-place short-conv fusion (#33504) replaces the branch's `state_in_place`, without its one-slot
+    condition: a verification batch with several rollback slots keeps the fused kernel (test cases added).
+  - Upstream's flat `CONCAT` kernel (#33389, dim 0 up to 128) and float4 `depth_mix` (#33507) replace the branch's.
+  - Qwen4 support (#33626), cherry-picked before the merge, came in twice: the dense FFN block is kept once.
+- What the merge of 2026-11-28 changed for the branch:
   - The MoE cache's graph code moved out of `llm_graph_context` into `llama_moe_cache::build_lookup` / `build_experts`
     (#32157); host mode posts its request around them in `build_moe_ffn`, and a layer with weight or input scales
     (#32669) stays out of host mode, as one with biases does. The slot map reads the experts per token from the lookup

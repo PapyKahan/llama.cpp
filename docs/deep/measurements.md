@@ -633,6 +633,34 @@ As served (three slots on a unified cache, vision projector on the 3070 Ti): 22.
 Ti; code 117 to 120, chat 96, 7K summary 122 to 128, 108K 96 (draft acceptance 0.57 on that answer against 0.75), 218K
 102 tok/s.
 
+### The merge of upstream 72a780e6a
+
+2026-12-04, the merged build (`e30fe4fcd`) against the build before it (`df4b3a4`, `115deee8e` merged plus #33626) and
+against upstream `72a780e6a` itself, on Qwen4-35B-A3B in ggml-org's Q8_0 with the `qwen4-35b-a3b-q8-deep` command
+(unified q5_1 KV at 262K, expert cache 11,000 MiB, cache phases, Q8_0 MTP head; host mode turns itself off, the host
+path taking no Q8_0 experts). One server per build, a cold expert cache each.
+
+Numerics, mean KLD on wikitext (8 × 512 tokens, the profile's offload and cache) against upstream's logits: upstream
+again 0, merged 0 (bit-identical), before 0.0234 (top-1 93.4 %, PPL 7.003 against 7.062 ± 0.41). The gap is not a
+fault on either side: the merged build with the PLE conv kernel cast to F32 (one rounding of its input left out) sits
+0.022 from the build before and 0.023 from upstream. This model moves by about 0.02 for any change in the rounding,
+which is the floor of a comparison between builds; compare a quantization against its reference on one build.
+
+Decode in tok/s (greedy, 600 tokens; code and chat twice, a 6K-token summary twice, 90K and 192K prompts) and prefill:
+
+| | code | chat | 6K | 90K | 192K | prefill 6K / 90K / 192K |
+|---|---|---|---|---|---|---|
+| before | 91 / 91 | 86 / 88 | 94 / 97 | 90 | 79 | 2,481 / 3,192 / 5,029 |
+| merged | 92 / 94 | 85 / 88 | 96 / 98 | 88 | 80 | 2,456 / 3,163 / 4,738 |
+| upstream, the same command | - | - | - | - | - | does not start: a 14.4 GiB prompt compute buffer at 8,192-token batches |
+| upstream, 2,048-token batches | 66 / 68 | 65 / 65 | 72 / 75 | 59 | 47 | 895 / 896 / 1,571 |
+| upstream, ggml-org's command (fit over both cards) | 44 / 42 | 43 / 42 | 51 / 50 | 41 | 37 | 387 / 380 / 694 |
+
+Follow-ups (+100 / +300 / +1000 / +3000 tokens after a 6K-token turn, time to the first token): before 1.29 / 1.49 /
+1.88 / 2.20 s, merged 1.32 / 1.46 / 1.91 / 2.30 s, upstream at 2,048-token batches 1.98 / 2.06 / 2.86 / 5.29 s,
+ggml-org's command 2.11 / 2.90 / 4.58 / 11.21 s. The behaviour checks (a tool call, an image, a thinking budget, two
+requests at once) pass on every build that starts.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the
