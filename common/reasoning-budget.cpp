@@ -6,6 +6,8 @@
 #include "log.h"
 
 #include <algorithm>
+#include <cctype>
+#include <functional>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -69,7 +71,72 @@ struct common_reasoning_budget_ctx {
     size_t force_pos;         // next position in forced_tokens to force
 
     int32_t end_match;        // index into end_matcher.seqs of the sequence that transitioned to DONE, -1 if none
+
+    // loop guard: the last loop_lines lines of the reasoning, normalized; when at most half of them are distinct and
+    // they average at most LOOP_MAX_CHARS characters, the reasoning is repeating short announcements and is forced to end
+    int32_t               loop_lines = 0;  // 0: off
+    std::string           loop_line;       // the line being read
+    std::vector<uint64_t> loop_hash;       // ring of the hashes of the last lines
+    std::vector<uint32_t> loop_len;        // and of their lengths
+    size_t                loop_pos = 0;    // next ring slot
+    size_t                loop_n   = 0;    // lines in the ring
 };
+
+// lines averaging more characters are an argument restated, not an announcement repeated
+static constexpr uint32_t LOOP_MAX_CHARS = 16;
+
+static void loop_guard_clear(common_reasoning_budget_ctx * ctx) {
+    ctx->loop_line.clear();
+    ctx->loop_pos = 0;
+    ctx->loop_n   = 0;
+}
+
+// feeds a piece of the reasoning to the loop guard; true when the last lines are a loop
+static bool loop_guard_feed(common_reasoning_budget_ctx * ctx, const std::string & piece) {
+    const size_t W = (size_t) ctx->loop_lines;
+    bool loop = false;
+    for (const char ch : piece) {
+        const unsigned char c = (unsigned char) ch;
+        if (c != '\n') {
+            // ASCII letters (lowercased) and digits count, other ASCII does not; any other script counts as is
+            if (c >= 0x80) {
+                ctx->loop_line.push_back((char) c);
+            } else if (std::isalnum(c)) {
+                ctx->loop_line.push_back((char) std::tolower(c));
+            }
+            continue;
+        }
+        if (ctx->loop_line.empty()) {
+            continue;
+        }
+        if (ctx->loop_hash.size() != W) {
+            ctx->loop_hash.assign(W, 0);
+            ctx->loop_len.assign(W, 0);
+        }
+        ctx->loop_hash[ctx->loop_pos] = std::hash<std::string>{}(ctx->loop_line);
+        ctx->loop_len[ctx->loop_pos]  = (uint32_t) ctx->loop_line.size();
+        ctx->loop_pos = (ctx->loop_pos + 1) % W;
+        ctx->loop_n   = std::min(ctx->loop_n + 1, W);
+        ctx->loop_line.clear();
+        if (ctx->loop_n < W) {
+            continue;
+        }
+        uint64_t chars = 0;
+        for (const uint32_t n : ctx->loop_len) {
+            chars += n;
+        }
+        if (chars > (uint64_t) LOOP_MAX_CHARS*W) {
+            continue;
+        }
+        std::vector<uint64_t> h = ctx->loop_hash;
+        std::sort(h.begin(), h.end());
+        const size_t distinct = std::unique(h.begin(), h.end()) - h.begin();
+        if (2*distinct <= W) {
+            loop = true;
+        }
+    }
+    return loop;
+}
 
 static const char * common_reasoning_budget_name(const struct llama_sampler * /*smpl*/) {
     return "reasoning-budget";
@@ -85,6 +152,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 ctx->state = REASONING_BUDGET_COUNTING;
                 ctx->remaining = ctx->budget;
                 COM_TRC("activated, budget=%d tokens\n", ctx->budget);
+                loop_guard_clear(ctx);
 
                 if (ctx->remaining <= 0) {
                     ctx->state = REASONING_BUDGET_FORCING;
@@ -120,6 +188,12 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 }
             } else if (ctx->state == REASONING_BUDGET_COUNTING) {
                 ctx->remaining--;
+                if (ctx->loop_lines > 0 && ctx->vocab != nullptr && ctx->remaining > 0 &&
+                        loop_guard_feed(ctx, common_token_to_piece(ctx->vocab, token, false))) {
+                    // ends the reasoning as an exhausted budget does, with the same message
+                    LOG_INF("reasoning loop guard: the last %d lines of the reasoning repeat short announcements, ending it\n", ctx->loop_lines);
+                    ctx->remaining = 0;
+                }
                 if (ctx->remaining <= 0) {
                     if (utf8_complete) {
                         ctx->state = REASONING_BUDGET_FORCING;
@@ -156,6 +230,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
                 ctx->remaining = ctx->budget;
                 ctx->end_matcher.reset();
                 ctx->end_match = -1;
+                loop_guard_clear(ctx);
                 COM_TRC("re-activated on new start tag, budget=%d tokens\n", ctx->budget);
 
                 if (ctx->remaining <= 0) {
@@ -198,12 +273,13 @@ static void common_reasoning_budget_reset(struct llama_sampler * smpl) {
     ctx->end_matcher.reset();
     ctx->force_pos = 0;
     ctx->end_match = -1;
+    loop_guard_clear(ctx);
 }
 
 static struct llama_sampler * common_reasoning_budget_init_state(
         const struct llama_vocab * vocab, const std::vector<llama_tokens> & start_seqs,
         const std::vector<llama_tokens> & end_seqs, const llama_tokens & forced_tokens,
-        int32_t budget, common_reasoning_budget_state initial_state);
+        int32_t budget, common_reasoning_budget_state initial_state, int32_t loop_lines);
 
 static struct llama_sampler * common_reasoning_budget_clone(const struct llama_sampler * smpl);
 
@@ -241,7 +317,8 @@ static struct llama_sampler * common_reasoning_budget_init_state(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
+        common_reasoning_budget_state     initial_state,
+        int32_t                           loop_lines) {
     // promote COUNTING with budget <= 0 to FORCING
     if (initial_state == REASONING_BUDGET_COUNTING && budget <= 0) {
         initial_state = REASONING_BUDGET_FORCING;
@@ -259,6 +336,7 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
+            /* .loop_lines    = */ std::max(0, loop_lines),
         }
     );
 }
@@ -269,8 +347,9 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state) {
-    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state);
+        common_reasoning_budget_state     initial_state,
+        int32_t                           loop_lines) {
+    return common_reasoning_budget_init_state(vocab, start_seqs, end_seqs, forced_tokens, budget, initial_state, loop_lines);
 }
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl) {

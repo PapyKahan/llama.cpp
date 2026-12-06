@@ -356,6 +356,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_hard_limits(-1, INT32_MAX)
         ->set_desc("Number of tokens in the reasoning budget (-1 = disabled)"));
 
+    add((new field_num("reasoning_loop_guard", params.sampling.reasoning_loop_guard))
+        ->set_hard_limits(0, 1024)
+        ->set_desc("Lines of repeated short announcements that end the reasoning as an exhausted budget does (0 = off)"));
+
     add((new field_str("reasoning_budget_start_tag"))
         ->set_desc("Token string marking the start of the reasoning budget section")
         ->set_handler([&](field_eval_context & ctx, const json & data) {

@@ -5,6 +5,7 @@
 #include "common.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 enum common_reasoning_budget_state {
@@ -32,6 +33,8 @@ enum common_reasoning_budget_state {
 //   forced_tokens  - token sequence forced when budget expires
 //   budget         - max tokens allowed in the reasoning block
 //   initial_state  - initial state
+//   loop_lines     - loop guard: forced to end, as on an exhausted budget, when at most half of the last loop_lines
+//                    lines of the reasoning are distinct and they are short (repeated announcements); 0 = off
 //
 struct llama_sampler * common_reasoning_budget_init(
         const struct llama_vocab        * vocab,
@@ -39,7 +42,8 @@ struct llama_sampler * common_reasoning_budget_init(
         const std::vector<llama_tokens> & end_seqs,
         const llama_tokens              & forced_tokens,
         int32_t                           budget,
-        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE);
+        common_reasoning_budget_state     initial_state = REASONING_BUDGET_IDLE,
+        int32_t                           loop_lines = 0);
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 

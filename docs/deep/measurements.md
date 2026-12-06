@@ -692,6 +692,17 @@ Ornith-1.5-122B against the installed build (`df4b3a4`), decode short / 6K / 108
 prefill 6K / 108K 1,526 / 1,491 against 1,165 / 1,520, follow-ups 2.26 / 1.98 / 2.87 / 3.73 s against
 2.31 / 2.00 / 2.57 / 3.77 s; the sanity answer and the checks match.
 
+### Reasoning loop guard
+
+2026-12-06, `--reasoning-loop-guard 32`. Offline, the same rule over 3,615 reasoning texts of earlier opencode
+sessions (Qwen4-35B-A3B and others, 8.4 M characters): it fires on 86 of them, every one a loop of short
+announcements on inspection, and on no other text; it fires about 32 lines after a loop starts, a few hundred tokens.
+Loops whose lines are long (an argument restated) reach at least 44 characters a line on average and are left alone.
+Online, on `qwen4-35b-a3b-q8-deep`, three recorded loops continued as the reasoning, twice each: with the guard the
+reasoning ended at once with the budget message and the planned call followed (6 of 6, about 100 tokens); without it
+the loop ran to the 3,000-token limit 4 times of 6. A long legitimate reasoning (30,000 tokens of arithmetic) did not
+trigger it.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the

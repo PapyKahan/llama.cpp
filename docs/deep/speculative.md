@@ -199,6 +199,24 @@ new cell after the gather and before the ubatch stores its own (`llama_memory_re
 `rs_s_copy_planes`, only in a graph with states past its ubatch). A pending rollback that the gather applies to such a
 state leaves its groups behind, as they hold the states before it.
 
+## Reasoning loop guard
+
+`--reasoning-loop-guard N` (request field `reasoning_loop_guard`; 0 = off, the default). Deep in long agent sessions
+Qwen4-35B-A3B decides on its tool calls and then keeps announcing them in its thinking ("Go.", "Making the calls.",
+"OK.") without ever closing it: at each sentence end its probability of the end-of-thinking token is about zero, with
+the reference encoder as with the Jinja template, on Q8_0 as on EXL3, at every effort level, and with the earlier
+loops of the history collapsed. Only a forced end gets it out, and the budget forces it tens of thousands of tokens
+later. The guard runs in the budget sampler while it counts (`common/reasoning-budget.cpp`): it hashes each line of
+the reasoning, normalized to its letters and digits, keeps the last N, and when at most half of them are distinct and
+they average at most 16 characters it ends the reasoning exactly as an exhausted budget does, with the budget message,
+which sends the model on to the call it had decided. Only the generated reasoning is read, never the prompt. Lines
+that long restate an argument rather than repeat an announcement, and are left to the budget.
+
+A continued reasoning (`continue_final_message` on the reasoning) is part of the generation prompt the sampler is
+prefilled with, so the budget counts it and the guard reads it. When the budget runs out, or the guard fires, within
+that prefill, the prefill stops there and the forcing starts at the first generated token; it used to advance over
+the prefill's own tokens and end before the generation began, so neither the budget nor the guard took effect.
+
 ## What did not work
 
 - Drafting the next window on the second GPU while the target verifies: a hit (window wholly accepted and the drafter's
