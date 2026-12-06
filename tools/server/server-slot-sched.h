@@ -91,8 +91,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
-    // host memory held outside the cache that counts against limit_size: the states of the suspended slots
-    size_t size_held = 0;
+    // host memory held outside the cache that counts against limit_size (the states of the suspended slots), read at
+    // each update so that it is never stale
+    std::function<size_t()> size_external;
 
     size_t size() const;
 

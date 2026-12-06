@@ -727,6 +727,13 @@ cells: 258 round trips, after each the target's and the drafter's states read ba
 Every 7 steps over one greedy request, the text stayed as coherent as without (two greedy runs of this profile already
 differ from each other, the CPU share of the expert misses following the cache's content).
 
+The same checks on other kinds of models, a unified cache of 16,384 cells and three slots (requests of 3.5K to 8.2K
+tokens that generate 1.5K or 3K each), every request completing with no context error: Ministral-3-8B (attention only,
+no drafter) with and without a prompt cache, a launch that fails (invalid token ids) and a client that leaves while a
+task is suspended; Qwen3.5-9B (hybrid recurrent) with its vision projector; Gemma-3-1B (sliding-window attention) with
+Gemma-3-270M as a separate draft model, two slots suspended at once and resumed in order; and `--no-kv-unified`, where
+nothing changes.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the
