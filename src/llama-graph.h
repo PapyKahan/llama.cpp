@@ -361,6 +361,7 @@ public:
     ggml_tensor * rep_cols_p = nullptr;
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
+    void set_input_planes(const llama_memory_recurrent_context * mctx);
 
     const llama_memory_recurrent_context * mctx;
 
@@ -373,6 +374,11 @@ public:
 
     // rows to gather, shared by all layers; empty when rs_in_place
     ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
+
+    // snapshots: the source rows of snapshot planes 1 .. n_rs_seq for each state, so that a state the slot search moves
+    // keeps its rollback snapshots (llama_memory_recurrent_context::s_copy_plane)
+    ggml_tensor * s_copy_planes = nullptr; // I32 [n_rs * n_rs_seq]
+    uint32_t      n_planes      = 0;       // n_rs_seq
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {

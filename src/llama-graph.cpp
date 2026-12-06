@@ -592,7 +592,27 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    set_input_planes(mctx);
     set_input_rep(mctx, ubatch);
+}
+
+void llm_graph_input_rs::set_input_planes(const llama_memory_recurrent_context * mctx) {
+    if (!s_copy_planes) {
+        return;
+    }
+    GGML_ASSERT(s_copy_planes->buffer && ggml_backend_buffer_is_host(s_copy_planes->buffer));
+
+    const uint32_t n_rs   = mctx->get_n_rs();
+    const int32_t  n_rows = (int32_t) (mctx->get_size()*(1 + n_planes));
+    int32_t *      data   = (int32_t *) s_copy_planes->data;
+
+    for (uint32_t p = 1; p <= n_planes; ++p) {
+        for (uint32_t i = 0; i < n_rs; ++i) {
+            const int32_t row = mctx->s_copy_plane(i, p);
+            GGML_ASSERT(row >= 0 && row < n_rows);
+            data[(p - 1)*n_rs + i] = row;
+        }
+    }
 }
 
 void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch) {
@@ -1342,6 +1362,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    inp_rs->set_input_planes(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -1391,6 +1412,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    inp_rs->set_input_planes(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -1451,6 +1473,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    inp_rs->set_input_planes(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -1533,6 +1556,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
         }
     }
 
+    inp_rs->set_input_planes(mctx->get_recr());
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
 }
 
@@ -4490,6 +4514,14 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
     inp->rs_in_place = mctx_cur->get_rs_in_place();
     inp->s_copy_rows = ggml_view_1d(ctx0, inp->s_copy, inp->rs_in_place ? 0 : n_rs, 0);
 
+    // only a graph with states past its ubatch copies planes; an unused input would get no buffer
+    if (mctx_cur->get_rs_snapshots() && n_rs > n_seqs) {
+        inp->n_planes      = mctx_cur->get_n_rs_seq();
+        inp->s_copy_planes = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rs*inp->n_planes);
+        ggml_set_input(inp->s_copy_planes);
+        ggml_set_name(inp->s_copy_planes, "rs_s_copy_planes");
+    }
+
     inp->has_rep = mctx_cur->get_rs_replay();
     if (inp->has_rep) {
         // the widest conv window of the model: the delta-net conv, or the PLE n-gram conv (qwen4exp)
@@ -4545,9 +4577,32 @@ ggml_tensor * llm_graph_context::build_rs(
     // state: it still holds the n_rs - n_seqs extra states and copies no state of a single sequence ubatch
     ggml_tensor * state_copy = get_state_rows ? inp->s_copy_tail : from_cache ? inp->s_copy_rows : inp->s_copy;
 
-    return build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
+    ggml_tensor * res = build_rs(s, state_copy, inp->s_copy_main, state_size, n_seqs,
                     kv_state->get_n_rs(), kv_state->get_head(), kv_state->get_size(), kv_state->get_rs_z(),
                     get_state_rows, in_place, from_cache);
+
+    // snapshots: the states past the ubatch that the slot search moved take their snapshot planes along, so that a
+    // rollback still finds them; after the gather above, which reads a pending rollback from one of these planes, and
+    // before the ubatch stores its own snapshots over the planes of its cells
+    if (inp->s_copy_planes && !gathered) {
+        const int64_t n_rs    = kv_state->get_n_rs();
+        const int64_t n_extra = n_rs - n_seqs;
+        const int64_t rs_size = kv_state->get_size();
+
+        ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        GGML_ASSERT(states->ne[1] == rs_size*(1 + (int64_t) inp->n_planes));
+
+        for (uint32_t p = 1; p <= inp->n_planes && n_extra > 0; ++p) {
+            ggml_tensor * idx  = ggml_view_1d(ctx0, inp->s_copy_planes, n_extra,
+                    ((p - 1)*n_rs + n_seqs)*ggml_element_size(inp->s_copy_planes));
+            ggml_tensor * rows = ggml_get_rows(ctx0, states, idx);
+            ggml_tensor * dst  = ggml_view_2d(ctx0, states, state_size, n_extra, states->nb[1],
+                    (p*rs_size + kv_state->get_head() + n_seqs)*states->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx0, rows, dst));
+        }
+    }
+
+    return res;
 }
 
 void llm_graph_context::build_conv_state_store(

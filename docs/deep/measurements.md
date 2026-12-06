@@ -680,6 +680,18 @@ token): before 1.29 / 1.53 / 1.89 / 2.23 s, merged 1.31 / 1.48 / 1.87 / 2.16 s, 
 passes on CUDA, as does test-chat. The 3090 holds 0.3 GiB more after the tests on the merged build (22.55 against 22.23
 GiB), and the replay build 0.55 GiB less at load.
 
+### Rollback groups of moved states
+
+2026-12-06, the fix that moves a state's rollback groups with its cell (see
+[speculative.md](speculative.md#rollback-groups-of-moved-states)). Three requests with tools at once, MTP drafts, the
+`qwen4-35b-a3b-q8-deep` command: the build without the fix aborted on every one of the last three passes, the fixed
+build ran five passes without an abort, with 33 states moved, and every edit and path copied exactly (8/8 per pass).
+Ornith-1.5-122B passed the same scenario. On the fixed build, Qwen4-35B-A3B decodes at 91 / 82 tok/s at 90K / 192K
+(MTP acceptance 0.70 / 0.70) and its follow-ups take 1.30 / 1.51 / 1.87 / 2.18 s, the merged build's figures.
+Ornith-1.5-122B against the installed build (`df4b3a4`), decode short / 6K / 108K: 55 / 49 / 48 against 56 / 48 / 49,
+prefill 6K / 108K 1,526 / 1,491 against 1,165 / 1,520, follow-ups 2.26 / 1.98 / 2.87 / 3.73 s against
+2.31 / 2.00 / 2.57 / 3.77 s; the sanity answer and the checks match.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the

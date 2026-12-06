@@ -187,6 +187,18 @@ Measured on the GSQ-RCO IQ3_S build, in host mode with a 17000 MiB decode cache,
   stay within 3 % of no drafter (the 3000-token follow-up 6 % slower), decode at 225K rises from 25.7 to 27.3 tok/s,
   and the 3090 peaks about 190 MiB higher.
 
+## Rollback groups of moved states
+
+A rejected draft rolls the recurrent state back from the rollback groups, the states the last ubatch left after each of
+its tokens (`n_rs_seq` groups past the first). The cache gathers a ubatch's sequences into consecutive cells, so a ubatch
+can move another sequence's cell out of its way; the graph used to copy only that state's last value, and its rollback
+groups stayed behind. A batch holding one slot's verification and another slot's prompt is split into two ubatches, and
+when the second one moved the first slot's cell, the rejection of a draft token could not roll back and the server
+aborted in `common_context_seq_rm`. Now the moved state takes its rollback groups along: `build_rs` copies them into its
+new cell after the gather and before the ubatch stores its own (`llama_memory_recurrent_context::s_copy_plane`, input
+`rs_s_copy_planes`, only in a graph with states past its ubatch). A pending rollback that the gather applies to such a
+state leaves its groups behind, as they hold the states before it.
+
 ## What did not work
 
 - Drafting the next window on the second GPU while the target verifies: a hit (window wholly accepted and the drafter's

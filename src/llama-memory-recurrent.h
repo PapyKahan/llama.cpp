@@ -209,6 +209,10 @@ public:
 
     int32_t s_copy(int i) const;
 
+    // snapshots: the source row of snapshot plane p (1 .. n_rs_seq) for state i, see build_rs
+    int32_t s_copy_plane(int i, uint32_t p) const;
+    uint32_t get_n_rs_seq() const;
+
     bool     get_rs_replay() const;
     bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
     uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i

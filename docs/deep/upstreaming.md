@@ -126,15 +126,6 @@ what was tried and dropped so that nobody repeats it.
 - The exclusive core needs the cache profile, so the very first session has none.
 - Over a long session, exchanges scatter the host copies, so large-batch uploads go in smaller pieces (at most about
   2.5 % slower, measured for 0.7 MB pieces against large ones).
-- The recurrent snapshots of a sequence are lost when the cache moves its cell: a ubatch gathers its sequences into
-  consecutive cells, and the cell it moves out keeps only its last state (`src_cell.rs_max = 0` in
-  `llama_memory_recurrent::find_slot`). A batch that holds one slot's draft verification and another slot's prompt is
-  split into two ubatches; when the second one moves the first slot's cell, the rejection of a draft token cannot roll
-  it back, and the server aborts in `common_context_seq_rm` ("failed to remove sequence 1 with p0=1236"). Seen with
-  Qwen4-35B-A3B, MTP drafts, three slots and requests with tools, on the installed build as on the merge of 2026-12-06.
-  `LLAMA_RS_REPLAY=1` does not abort, at the cost of the state marks (follow-ups about 1 s slower, see
-  [measurements.md](measurements.md#the-merge-of-upstream-d80eed8d8)). The fix is to move the snapshot planes with the
-  cell, or to keep spare cells so that a gather moves no cell with live snapshots.
 - Server (upstream, not this branch's changes): with `--kv-unified`, a text batch that finds no room purges the first idle
   slot in index order, which is often the live session, and an image chunk does not purge and retry at all, so a long
   agent session failed on a screenshot while two stale slots held 120K cells. A small server PR: least recently used

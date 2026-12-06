@@ -691,10 +691,8 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
             std::swap(dst_cell.rs_max, src_cell.rs_max);
             std::swap(dst_cell.rs_pend, src_cell.rs_pend);
             std::swap(dst_cell.seq_id, src_cell.seq_id);
-            // the cell moved out only gets its final state copied, its rollback snapshots stay behind
-            if (!rs_replay) {
-                src_cell.rs_max = 0;
-            }
+            // the cell moved out takes its rollback snapshots along: the graph copies its snapshot planes with its state
+            // (llama_memory_recurrent_context::s_copy_plane), a pending rollback is handled once the range is known
 
             // swap tails
             for (uint32_t j = 0; j < size; ++j) {
@@ -756,6 +754,15 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
 
         for (int i = min; i <= max; ++i) {
+            // a cell of the range outside the ubatch gets its state from the gather, which applies a pending rollback
+            // (s_copy): its snapshots then belong to the state before it
+            if (!rs_replay && n_rs_seq > 0 && i >= min + (int) n_seqs) {
+                for (const llama_seq_id sid : cells[i].seq_id) {
+                    if (sid >= 0 && (size_t) sid < rs_idx.size() && rs_idx[sid] != 0) {
+                        cells[i].rs_max = 0;
+                    }
+                }
+            }
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
@@ -1511,6 +1518,10 @@ bool llama_memory_recurrent_context::get_rs_replay() const {
     return mem->rs_replay;
 }
 
+uint32_t llama_memory_recurrent_context::get_n_rs_seq() const {
+    return mem->n_rs_seq;
+}
+
 bool llama_memory_recurrent_context::get_rs_snapshots() const {
     // rs_replay keeps one state plane, so its states can be in place like without rollback
     return mem->n_rs_seq != 0 && !mem->rs_replay;
@@ -1518,6 +1529,17 @@ bool llama_memory_recurrent_context::get_rs_snapshots() const {
 
 uint32_t llama_memory_recurrent_context::get_rs_rep(int i) const {
     return is_full ? 0 : mem->cells[i + mem->head].rs_rep;
+}
+
+int32_t llama_memory_recurrent_context::s_copy_plane(int i, uint32_t p) const {
+    const uint32_t cell_idx = i + get_head();
+    const auto &   cell     = mem->cells[cell_idx];
+
+    // the rows of snapshot plane p: a cell the slot search moved that has live snapshots takes them from where it was,
+    // any other cell copies its own rows (a no-op)
+    const bool moved = !is_full && cell.rs_max > 0 && cell.src0 >= 0 && (uint32_t) cell.src0 != cell_idx;
+
+    return (int32_t) (p*mem->size + (moved ? (uint32_t) cell.src0 : cell_idx));
 }
 
 int32_t llama_memory_recurrent_context::s_copy(int i) const {
