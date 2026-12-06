@@ -710,6 +710,23 @@ prompts of about 3K tokens), the sub-batch size capped by a test switch to 5, 7 
 49 and 3 times, each a case where the build before threw, and every request completed; with the cap at 5, a count to
 60, a file summary and a story came out exact and coherent with 167 cuts moved.
 
+### KV admission
+
+2026-12-06, `qwen4-35b-a3b-ud-q4kxl-deep` (three slots, unified q5_1 KV, MTP drafter), requests that each read a
+different source file and generate a fixed length, together more than the cache holds; without KV admission such a set
+fails every running request with "Context size has been exceeded", as the agent session of 59K, 64K, 100K and 88K did:
+
+| Cache | Requests at once (prompt + generated tokens) | With KV admission |
+|---|---|---|
+| 65,536 | 20.5K, 17.1K, 17.9K + 8,000 each | one suspended at 23,928 tokens (315 MiB in host memory, 70 ms), resumed in 54 ms when another ended; all three complete |
+| 65,536 | 29.3K, 26.1K, 26.2K + 2,000 each | the third waits at launch and starts when the first ends; all three complete |
+| 262,144 | 83.5K, 87.7K, 106.3K + 4,000 each | the third waits at launch; all three complete |
+
+A test switch sent the running slots to host memory and back every 5 steps, two requests at once interleaving their
+cells: 258 round trips, after each the target's and the drafter's states read back byte for byte the same as before.
+Every 7 steps over one greedy request, the text stayed as coherent as without (two greedy runs of this profile already
+differ from each other, the CPU share of the expert misses following the cache's content).
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the

@@ -1733,6 +1733,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--kv-admission"},
+        {"--no-kv-admission"},
+        "with a unified KV cache shared by several slots, a task starts only when its prompt fits beside the tasks before it,\n"
+        "and when the running tasks fill the cache the latest ones are suspended (their state waits in host memory) and\n"
+        "resumed, in order, once there is room again, instead of failing with a full context (default: enabled)",
+        [](common_params & params, bool value) {
+            params.kv_admission = value;
+        }
+    ).set_env("LLAMA_ARG_KV_ADMISSION").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
         string_format("whether to use context shift on infinite text generation (default: %s)", params.ctx_shift ? "enabled" : "disabled"),

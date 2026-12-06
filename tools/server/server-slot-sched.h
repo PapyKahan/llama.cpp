@@ -91,6 +91,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // host memory held outside the cache that counts against limit_size: the states of the suspended slots
+    size_t size_held = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;

@@ -129,7 +129,8 @@ what was tried and dropped so that nobody repeats it.
 - Server (upstream, not this branch's changes): with `--kv-unified`, a text batch that finds no room purges the first idle
   slot in index order, which is often the live session, and an image chunk does not purge and retry at all, so a long
   agent session failed on a screenshot while two stale slots held 120K cells. A small server PR: least recently used
-  slot first, and make room before an image chunk.
+  slot first, and make room before an image chunk. The branch's KV admission ([server.md](server.md#kv-admission))
+  frees the idle slots before any step that needs their cells, image chunks included.
 
 ## A possible split, later
 

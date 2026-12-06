@@ -421,6 +421,74 @@ struct server_slot {
         prompt.clear();
     }
 
+    // kv admission (params.kv_admission): the order the slot took its task in, the oldest has the cache first
+    uint64_t n_admit = 0;
+
+    // a suspended slot keeps its task and `prompt`, but not its cells: either their state waits in host memory
+    // (susp_tgt/susp_dft), or, for a task that has not started yet, its prompt comes from the prompt cache once
+    // there is room (susp_from_cache)
+    bool suspended       = false;
+    bool susp_from_cache = false;
+    common_state_data susp_tgt;
+    common_state_data susp_dft;
+
+    // between two steps only: the slot has no entry in the batch
+    bool suspend() {
+        GGML_ASSERT(!suspended && spec_i_batch.empty());
+
+        common_context_wait(ctx_dft);
+
+        const size_t n_tgt = llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t n_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        susp_tgt.resize(n_tgt);
+        susp_dft.resize(n_dft);
+
+        if (llama_state_seq_get_data_ext(ctx_tgt, susp_tgt.data(), n_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_tgt ||
+            (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, susp_dft.data(), n_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) != n_dft)) {
+            susp_tgt = {};
+            susp_dft = {};
+            return false;
+        }
+
+        mem.seq_rm(id, -1, -1);
+
+        suspended = true;
+        i_batch   = -1;
+
+        return true;
+    }
+
+    // the state goes back to the cells it is given; false leaves the slot suspended, with its state
+    bool resume_state() {
+        GGML_ASSERT(suspended && !susp_from_cache);
+
+        common_context_wait(ctx_dft);
+
+        if (llama_state_seq_set_data_ext(ctx_tgt, susp_tgt.data(), susp_tgt.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) != susp_tgt.size() ||
+            (ctx_dft && llama_state_seq_set_data_ext(ctx_dft, susp_dft.data(), susp_dft.size(), id, LLAMA_STATE_SEQ_FLAGS_NONE) != susp_dft.size())) {
+            mem.seq_rm(id, -1, -1);
+            return false;
+        }
+
+        suspended = false;
+        susp_tgt  = {};
+        susp_dft  = {};
+
+        return true;
+    }
+
+    // a task that ends while suspended leaves no cells behind, so its prompt is gone too
+    void drop_suspended() {
+        if (suspended) {
+            suspended       = false;
+            susp_from_cache = false;
+            susp_tgt        = {};
+            susp_dft        = {};
+            prompt.clear();
+        }
+    }
+
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
 
@@ -729,6 +797,8 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
+            drop_suspended();
+
             // do not keep context of the child slots - the parent's context is enough
             // nor of the stateless slots - no task ever reuses it
             if (task->is_child() || task->is_stateless() || audio_stream || task->type == SERVER_TASK_TYPE_REALTIME) {
@@ -883,6 +953,7 @@ struct server_slot {
             {"n_ctx",         n_ctx},
             {"speculative",   can_speculate()},
             {"is_processing", is_processing()},
+            {"is_suspended",  suspended},
         };
 
         const auto & ptask = task ? task : task_prev;
@@ -1921,6 +1992,210 @@ private:
         }
     }
 
+    //
+    // kv admission: with a unified KV cache the slots share n_ctx cells, so the room is given to the tasks in the
+    // order they took their slot. Each task reserves the cells it holds once it has the room its next step needs:
+    // its whole prompt while that is processed, then its tokens and one verification. A task starts only when its
+    // reservation fits beside those of the tasks before it, otherwise it waits suspended; when the running tasks grow
+    // past n_ctx, the latest ones are suspended (their state waits in host memory) and resumed, in order, once the
+    // tasks before them leave room. The idle slots give their cells first (saved to the prompt cache if any).
+    //
+
+    uint64_t n_admit_next = 0;
+
+    bool kv_admission_on() const {
+        return params_base.kv_admission && params_base.kv_unified && slots.size() > 1;
+    }
+
+    // the cells one generation step adds: the sampled token, the draft and the pads of its verification
+    int32_t kv_step_cells() const {
+        if (!spec) {
+            return 1;
+        }
+        return std::max(1 + common_speculative_n_max(spec.get()), spec_pad_to);
+    }
+
+    int64_t kv_reserve(const server_slot & slot) const {
+        const int64_t n_step = slot.task->need_sampling() ? kv_step_cells() : 0;
+        if (slot.state == SLOT_STATE_GENERATING) {
+            return slot.prompt.n_tokens() + n_step;
+        }
+        return std::max(slot.task->n_tokens(), slot.prompt.n_tokens()) + n_step;
+    }
+
+    // a slot whose state can wait in host memory between two steps
+    bool kv_can_suspend(const server_slot & slot) const {
+        if (slot.task->is_parent() || slot.task->is_child() || slot.audio_stream) {
+            return false;
+        }
+        if (slot.task->type != SERVER_TASK_TYPE_COMPLETION && slot.task->type != SERVER_TASK_TYPE_INFILL) {
+            return false;
+        }
+        return slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_GENERATING;
+    }
+
+    // the cells the idle slots hold go back to the cache, saved to the prompt cache when there is one
+    void kv_free_idle_slots() {
+        if (params_base.cache_idle_slots) {
+            cache_idle_slots();
+            return;
+        }
+        for (auto & slot : slots) {
+            if (!slot.is_processing() && slot.prompt.n_tokens() > 0) {
+                slot.prompt_clear();
+            }
+        }
+    }
+
+    // a new task starts at once only when no task before it waits and its reservation fits
+    bool kv_admits(const server_task & task) const {
+        int64_t used = 0;
+        for (const auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                if (slot.suspended) {
+                    return false;
+                }
+                used += kv_reserve(slot);
+            }
+        }
+        int64_t need = task.n_tokens() + (task.need_sampling() ? kv_step_cells() : 0);
+        for (const auto & child : task.child_tasks) {
+            need += child.n_tokens() + kv_step_cells();
+        }
+        return used == 0 || used + need <= n_ctx;
+    }
+
+    // launch the task suspended: its prompt comes from the prompt cache once it has room, or, when the slot keeps
+    // the cells it reuses, from the state they are saved to
+    bool kv_launch_suspended(server_slot & slot, bool update_cache) {
+        if (update_cache && prompt_cache) {
+            if (slot.prompt_save(*prompt_cache)) {
+                prompt_cache->update();
+            }
+            slot.prompt_clear();
+            slot.suspended       = true;
+            slot.susp_from_cache = true;
+            return true;
+        }
+        return slot.suspend();
+    }
+
+    bool kv_resume(server_slot & slot) {
+        const int64_t t_start = ggml_time_us();
+
+        if (slot.susp_from_cache) {
+            slot.suspended       = false;
+            slot.susp_from_cache = false;
+            if (prompt_cache) {
+                if (!slot.prompt_load(*prompt_cache, slot.task->tokens, slot.lora)) {
+                    slot.prompt_clear();
+                }
+                prompt_cache->update();
+            }
+        } else if (!slot.resume_state()) {
+            return false;
+        }
+
+        SLT_INF(slot, "resumed: n_tokens = %d, %.0f ms\n", slot.prompt.n_tokens(), (ggml_time_us() - t_start) / 1000.0);
+        return true;
+    }
+
+    // before the batch of a step is built: which tasks run, which wait
+    void kv_admission_step() {
+        if (!kv_admission_on()) {
+            return;
+        }
+
+        std::vector<server_slot *> order;
+        for (auto & slot : slots) {
+            if (slot.is_processing() && slot.task) {
+                order.push_back(&slot);
+            }
+        }
+        std::sort(order.begin(), order.end(), [](const server_slot * a, const server_slot * b) { return a->n_admit < b->n_admit; });
+
+        // a suspended task comes back with room for a batch more, so that the tasks before it do not suspend it again
+        // at once
+        const int64_t n_margin = llama_n_batch(ctx_tgt);
+
+        int64_t used    = 0;
+        bool    blocked = false;
+
+        std::vector<server_slot *> to_suspend;
+        std::vector<server_slot *> to_resume;
+
+        for (auto * slot : order) {
+            const int64_t need = kv_reserve(*slot);
+            const int64_t room = slot->suspended ? need + n_margin : need;
+
+            if (!blocked && (used == 0 || used + room <= n_ctx)) {
+                used += need;
+                if (slot->suspended) {
+                    to_resume.push_back(slot);
+                }
+                continue;
+            }
+
+            blocked = true;
+
+            if (slot->suspended) {
+                continue;
+            }
+            if (!kv_can_suspend(*slot)) {
+                used += need; // it keeps running, the next ones wait
+                continue;
+            }
+            to_suspend.push_back(slot);
+        }
+
+        for (auto * slot : to_suspend) {
+            const int32_t n_tokens = slot->prompt.n_tokens();
+            const int64_t t_start  = ggml_time_us();
+            if (!slot->suspend()) {
+                SLT_ERR(*slot, "%s", "failed to save the state of the slot, it keeps running\n");
+                continue;
+            }
+            SLT_INF(*slot, "suspended: n_tokens = %d, %.1f MiB in host memory, %.0f ms (the tasks before it reserve %" PRId64 " of %d cells)\n",
+                    n_tokens, (slot->susp_tgt.size() + slot->susp_dft.size()) / (1024.0 * 1024.0),
+                    (ggml_time_us() - t_start) / 1000.0, used, n_ctx);
+        }
+
+        int64_t n_idle = 0;
+        for (const auto & slot : slots) {
+            if (!slot.is_processing()) {
+                n_idle += slot.prompt.n_tokens();
+            }
+        }
+        if (n_idle > 0 && used + n_idle > n_ctx) {
+            kv_free_idle_slots();
+        }
+
+        for (auto * slot : to_resume) {
+            if (kv_resume(*slot)) {
+                continue;
+            }
+            // with nothing before it, the task cannot get the room it needs by waiting
+            if (slot == order.front()) {
+                send_error(*slot, "failed to restore the state of a suspended task", ERROR_TYPE_SERVER);
+                slot->release();
+                continue;
+            }
+            SLT_WRN(*slot, "%s", "failed to restore the state of the slot, it waits\n");
+            break;
+        }
+
+        if (prompt_cache) {
+            size_t held = 0;
+            for (const auto & slot : slots) {
+                held += slot.susp_tgt.size() + slot.susp_dft.size();
+            }
+            if (held != prompt_cache->size_held) {
+                prompt_cache->size_held = held;
+                prompt_cache->update();
+            }
+        }
+    }
+
     // call only when the task is sure to launch on the slot
     void update_prompt_cache(server_slot & slot, const server_task & task) {
         SRV_TRC("%s", "updating prompt cache\n");
@@ -2003,6 +2278,8 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        slot.n_admit = n_admit_next++;
+
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -3177,8 +3454,17 @@ private:
                         }
                     }
 
+                    // kv admission: a task that does not fit beside the tasks before it waits suspended in its slot
+                    const bool kv_wait = kv_admission_on() && !task.is_parent() &&
+                        (task.type == SERVER_TASK_TYPE_COMPLETION || task.type == SERVER_TASK_TYPE_INFILL) &&
+                        !kv_admits(task) && kv_launch_suspended(*slot, plan.update_cache);
+
+                    if (kv_wait) {
+                        SRV_INF("task %d waits for room in the KV cache in slot %d: n_tokens = %d\n", id_task, slot->id, task.n_tokens());
+                    }
+
                     // the task is not deferred past this point
-                    if (plan.update_cache && prompt_cache) {
+                    if (!kv_wait && plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
                     }
 
@@ -3876,9 +4162,14 @@ private:
     }
 
     void pre_decode() {
+        kv_admission_step();
+
         // apply context-shift if needed
         // TODO: simplify and improve
         iterate(slots, [&](server_slot & slot) {
+            if (slot.suspended) {
+                return;
+            }
             if (slot.task && (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME)) {
                 // TTS and realtime conversation slots drive their own decode loop, never enter the shared batch
                 return;
@@ -3955,7 +4246,7 @@ private:
 
         // determine which slots are generating and drafting
         iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+            if (slot.state != SLOT_STATE_GENERATING || slot.suspended || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                 return;
             }
 
@@ -4107,7 +4398,7 @@ private:
                     return;
                 }
 
-                if (!slot.is_processing() || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                if (!slot.is_processing() || slot.suspended || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                     return;
                 }
 
@@ -5013,6 +5304,10 @@ private:
         };
 
         iterate(slots, [&](server_slot & slot) {
+            if (slot.suspended) {
+                return;
+            }
+
             // optionally send prompt processing progress
             if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT) {
                 if (slot.task->params.stream && slot.task->params.return_progress) {

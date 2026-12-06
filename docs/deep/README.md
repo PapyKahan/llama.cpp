@@ -82,6 +82,7 @@ evicted one is first downloaded into a spare host slot. Host memory then holds o
 | [speculative.md](speculative.md) | the MTP drafter: trimmed draft vocabulary, the cumulative draft stop, graph slots, padded verifications, the asynchronous catch-up, backend sampling, the n-gram row prefetch, Mistral-Small-4's EAGLE head as a stacked MTP head |
 | [attention.md](attention.md) | QSA at long context: k-pool tables, the lightning indexer, sparse flash attention, chunked QSA; a quantized cache read in place by the tensor-core kernel (Mistral-Small-4's MLA, Ornith's full attention) |
 | [prefill.md](prefill.md) | prompt processing: MMQ for MoE at large batches, balanced prompt chunks, the checkpoint tail, the n-gram gather |
+| [server.md](server.md) | the server: KV admission, which gives a unified cache to the tasks in order and suspends the latest when it fills |
 | [reference.md](reference.md) | every switch (environment and command line) with its default, the new ggml ops and backend entry points, the commits |
 | [measurements.md](measurements.md) | hardware, model files, harness, method, results and the pitfalls of measuring this model |
 | [upstreaming.md](upstreaming.md) | the work to do before any upstream pull request, a possible split for later, and what was tried and dropped |
