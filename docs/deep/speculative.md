@@ -217,6 +217,15 @@ prefilled with, so the budget counts it and the guard reads it. When the budget 
 that prefill, the prefill stops there and the forcing starts at the first generated token; it used to advance over
 the prefill's own tokens and end before the generation began, so neither the budget nor the guard took effect.
 
+## Draft verifications in smaller sub-batches
+
+When the unified KV cache is full, the server retries a batch in smaller sub-batches. A slot's draft verification is
+sampled from the logits of one decode, so upstream threw when a sub-batch cut through one ("speculative batch index N is
+not inside the current sub-batch", #24840), which failed every request being processed; an agent session's subagents
+met it beside a long main conversation. Now a cut never falls inside a slot's verification (`spec_aligned_end`: it
+moves before the slot's entries, or past them when they start the sub-batch), a slot whose verification is in another
+sub-batch is sampled after that one, and its indices are made relative to the sub-batch whose logits it reads.
+
 ## What did not work
 
 - Drafting the next window on the second GPU while the target verifies: a hit (window wholly accepted and the drafter's

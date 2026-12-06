@@ -3744,7 +3744,10 @@ private:
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
-            const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            int32_t n_tokens = std::min(n_batch, batch.size() - off);
+            if (off + n_tokens < batch.size()) {
+                n_tokens = spec_aligned_end(off, off + n_tokens) - off;
+            }
             try {
                 scoped_timer t(t_decode, n_decode);
                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
@@ -4819,6 +4822,23 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
+    // The end of a sub-batch [off, end) moved out of any slot's draft verification: its entries are sampled together
+    // from the logits of one decode (post_decode), so a smaller batch after a full KV cache must not split them. A
+    // slot's entries are consecutive and the slots' ranges disjoint, so one move per range is enough; a range that
+    // starts at off is taken whole, a few tokens past the requested size.
+    int32_t spec_aligned_end(int32_t off, int32_t end) const {
+        for (const auto & slot : slots) {
+            if (slot.spec_i_batch.empty()) {
+                continue;
+            }
+            const auto [lo, hi] = std::minmax_element(slot.spec_i_batch.begin(), slot.spec_i_batch.end());
+            if (*lo < end && end <= *hi) {
+                end = *lo > off ? *lo : *hi + 1;
+            }
+        }
+        return end;
+    }
+
     bool decode(int32_t & n_batch, int32_t off) {
         SRV_DBG("n_batch (effective) = %d, off = %d\n", n_batch, off);
 
@@ -4975,13 +4995,15 @@ private:
             return idx >= off && idx < off + n_batch_tokens;
         };
 
-        // TODO @ngxson : it's tricky to make sub-batch compatible with common_sampler_sample_and_accept_n,
-        // so for now we will throw an error in this case: https://github.com/ggml-org/llama.cpp/issues/24840
+        // a slot's draft verification is sampled from the logits of one decode: the sub-batches never split it
+        // (spec_aligned_end), and a slot whose verification is in another sub-batch is sampled after that one
         iterate(slots, [&](server_slot & slot) {
+            size_t n_inside = 0;
             for (auto & i : slot.spec_i_batch) {
-                if (!is_inside_view(i)) {
-                    throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
-                }
+                n_inside += is_inside_view(i);
+            }
+            if (n_inside != 0 && n_inside != slot.spec_i_batch.size()) {
+                throw std::runtime_error(string_format("the speculative batch of slot %d is split across sub-batches at [%d, %d)", slot.id, off, off + n_batch_tokens));
             }
         });
 
@@ -5100,7 +5122,7 @@ private:
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    slot.spec_draft.empty() || slot.spec_i_batch.empty() || !is_inside_view(slot.spec_i_batch.front())) {
                 return;
             }
 
@@ -5109,8 +5131,12 @@ private:
 
             GGML_ASSERT(n_draft > 0);
 
-            // batch indices of the draft tokens, used to get the token probabilities below
+            // batch indices of the draft tokens, used to get the token probabilities below; the logits of a sub-batch
+            // are indexed from its first entry
             auto spec_i_batch = std::move(slot.spec_i_batch);
+            for (auto & i : spec_i_batch) {
+                i -= off;
+            }
 
             // verify and try to accept the draft
             {

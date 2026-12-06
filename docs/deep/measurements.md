@@ -703,6 +703,13 @@ reasoning ended at once with the budget message and the planned call followed (6
 the loop ran to the 3,000-token limit 4 times of 6. A long legitimate reasoning (30,000 tokens of arithmetic) did not
 trigger it.
 
+### Draft verifications in smaller sub-batches
+
+2026-12-06, `qwen4-35b-a3b-ud-q4kxl-deep`, three requests at once (one generating at length with MTP drafts, two
+prompts of about 3K tokens), the sub-batch size capped by a test switch to 5, 7 and 11 tokens: the cut was moved 97,
+49 and 3 times, each a case where the build before threw, and every request completed; with the cap at 5, a count to
+60, a file summary and a story came out exact and coherent with 167 cuts moved.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the
