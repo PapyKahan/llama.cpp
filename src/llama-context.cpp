@@ -2957,7 +2957,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
-    GGML_ASSERT(n_tokens_all <= cparams.n_batch);
+    if (n_tokens_all > cparams.n_batch) {
+        LLAMA_LOG_ERROR("%s: n_tokens = %u exceeds n_batch = %u\n",
+                __func__, n_tokens_all, cparams.n_batch);
+        return -1;
+    }
 
     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
         LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
@@ -2971,7 +2975,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+    if (!cparams.causal_attn && n_tokens_all > cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: non-causal attention requires n_ubatch >= n_tokens (n_ubatch = %u, n_tokens = %u)\n",
+                __func__, cparams.n_ubatch, n_tokens_all);
+        return -1;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -4426,7 +4434,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         GGML_ASSERT(p != nullptr);
         return (const uint8_t *) p;
     };
-    // experts [from, to) from their host copies, in pieces whose copies are contiguous, then pad bytes of expert to
+    // experts [from, to) from their host copies, in pieces whose copies are contiguous, then pad bytes of expert to;
+    // a piece still in place in a mapping of the model file is queued for the MoE cache's direct I/O reads, if it has them
+    auto put = [&](const uint8_t * p, size_t offs, size_t size) {
+        if (p != (const uint8_t *) src->data + offs || !lctx->moe_cache || !lctx->moe_cache->upload_experts(src, dst, offs, size)) {
+            ggml_backend_tensor_set_async(backend, dst, p, offs, size);
+        }
+    };
     auto upload = [&](int64_t from, int64_t to, size_t pad) {
         while (from < to) {
             const uint8_t * p0 = host_of(from);
@@ -4434,11 +4448,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             while (from + n < to && host_of(from + n) == p0 + n*expert_size) {
                 n++;
             }
-            ggml_backend_tensor_set_async(backend, dst, p0, from*expert_size, n*expert_size);
+            put(p0, from*expert_size, n*expert_size);
             from += n;
         }
         if (pad > 0) {
-            ggml_backend_tensor_set_async(backend, dst, host_of(to), to*expert_size, pad);
+            put(host_of(to), to*expert_size, pad);
         }
     };
 
@@ -4473,6 +4487,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         upload(next, last + 1, padding);
 
         first = last + 1;
+    }
+
+    if (lctx->moe_cache) {
+        lctx->moe_cache->flush_uploads(backend);
     }
 
     return true;
