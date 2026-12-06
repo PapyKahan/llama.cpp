@@ -661,6 +661,25 @@ Follow-ups (+100 / +300 / +1000 / +3000 tokens after a 6K-token turn, time to th
 ggml-org's command 2.11 / 2.90 / 4.58 / 11.21 s. The behaviour checks (a tool call, an image, a thinking budget, two
 requests at once) pass on every build that starts.
 
+### The merge of upstream d80eed8d8
+
+2026-12-06, the merged build (`9bb180acd`) against the installed build (`df4b3a4`) on Qwen4-35B-A3B in ggml-org's Q8_0
+with the `qwen4-35b-a3b-q8-deep` command, one server per build, a cold expert cache each, the same harness as above.
+`LLAMA_RS_REPLAY=1` is the merged build rolling the recurrent state back by replay instead of the snapshots.
+
+| | code | chat | 6K | 90K | 192K | prefill 6K / 90K / 192K | MTP acceptance 90K / 192K |
+|---|---|---|---|---|---|---|---|
+| before | 93 / 89 | 89 / 90 | 95 / 97 | 88 | 78 | 2,494 / 3,039 / 4,600 | 0.68 / 0.62 |
+| merged | 93 / 99 | 89 / 89 | 98 / 98 | 93 | 83 | 2,899 / 3,145 / 4,768 | 0.72 / 0.69 |
+| merged, `LLAMA_RS_REPLAY=1` | 94 / 97 | 84 / 94 | 97 / 102 | 91 | 81 | 2,474 / 3,058 / 4,697 | 0.69 / 0.68 |
+
+The higher acceptance at long context is upstream's MTP fix for Qwen4 (#33778: the hidden input normalized over the
+full width of the streams). Follow-ups (+100 / +300 / +1000 / +3000 tokens after a 6K-token turn, time to the first
+token): before 1.29 / 1.53 / 1.89 / 2.23 s, merged 1.31 / 1.48 / 1.87 / 2.16 s, merged with replay 2.79 / 2.27 / 2.99 /
+3.20 s: without the snapshots the turn loses the state marks. The behaviour checks pass on all three; test-backend-ops
+passes on CUDA, as does test-chat. The 3090 holds 0.3 GiB more after the tests on the merged build (22.55 against 22.23
+GiB), and the replay build 0.55 GiB less at load.
+
 ## Pitfalls of measuring here
 
 - **systemd-oomd**: the user slice is killed at 80 % memory pressure for 30 s, and the victim is the cgroup holding the
