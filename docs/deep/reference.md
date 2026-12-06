@@ -111,7 +111,7 @@ and [prefill.md](prefill.md).
 |---|---|---|---|
 | `--moe-cache-cpu-share F` | 0 | PR #30966 | share of the cache misses computed on the CPU (also gives host mode its zero slots) |
 | `--kv-admission`, `--no-kv-admission` | on | | with a unified KV cache and several slots: a task starts only when its prompt fits beside the tasks before it, and the latest tasks are suspended to host memory when the running ones fill the cache, then resumed in order (see [server.md](server.md#kv-admission)) |
-| `--reasoning-loop-guard N` | 0 | | ends a reasoning whose last N lines repeat short announcements (at most half distinct, 16 characters on average), as an exhausted budget does, with `--reasoning-budget-message`; 0 = off; per request `reasoning_loop_guard` (see [speculative.md](speculative.md#reasoning-loop-guard)) |
+| `--reasoning-loop-guard N` | 0 | | ends a reasoning whose last N lines repeat short announcements (at most half distinct, 16 characters on average), as an exhausted budget does, with `--reasoning-budget-message`; 0 = off, at least 4 otherwise; per request `reasoning_loop_guard` (see [speculative.md](speculative.md#reasoning-loop-guard)) |
 | `--spec-draft-vocab`, `--no-spec-draft-vocab` | off | PR #30380 | reduced draft LM head: the lowest 32768 ids and the end-of-generation ids, plus dynamic rows |
 | `--spec-draft-vocab-dynamic-rows N` | 16384 | PR #30380 | other ids a low-rank projection ranks best per draft token; 0 = the lowest ids only |
 | `--spec-draft-vocab-dynamic-rank N` | 512 | PR #30380 | rank of that projection |

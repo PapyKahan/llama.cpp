@@ -201,7 +201,7 @@ state leaves its groups behind, as they hold the states before it.
 
 ## Reasoning loop guard
 
-`--reasoning-loop-guard N` (request field `reasoning_loop_guard`; 0 = off, the default). Deep in long agent sessions
+`--reasoning-loop-guard N` (request field `reasoning_loop_guard`; 0 = off, the default; at least 4 lines). Deep in long agent sessions
 Qwen4-35B-A3B decides on its tool calls and then keeps announcing them in its thinking ("Go.", "Making the calls.",
 "OK.") without ever closing it: at each sentence end its probability of the end-of-thinking token is about zero, with
 the reference encoder as with the Jinja template, on Q8_0 as on EXL3, at every effort level, and with the earlier
@@ -209,22 +209,28 @@ loops of the history collapsed. Only a forced end gets it out, and the budget fo
 later. The guard runs in the budget sampler while it counts (`common/reasoning-budget.cpp`): it hashes each line of
 the reasoning, normalized to its letters and digits, keeps the last N, and when at most half of them are distinct and
 they average at most 16 characters it ends the reasoning exactly as an exhausted budget does, with the budget message,
-which sends the model on to the call it had decided. Only the generated reasoning is read, never the prompt. Lines
-that long restate an argument rather than repeat an announcement, and are left to the budget.
+which sends the model on to the call it had decided. It reads the reasoning only: the prompt counts only where it
+continues one (below). Lines that long restate an argument rather than repeat an announcement, and are left to the
+budget. It can also end a legitimate reasoning made of short repeated lines, such as a grid reprinted while solving a
+puzzle or a word spelled one letter per line; it is meant for the models that loop, per profile.
 
 A continued reasoning (`continue_final_message` on the reasoning) is part of the generation prompt the sampler is
 prefilled with, so the budget counts it and the guard reads it. When the budget runs out, or the guard fires, within
-that prefill, the prefill stops there and the forcing starts at the first generated token; it used to advance over
-the prefill's own tokens and end before the generation began, so neither the budget nor the guard took effect.
+that prefill, the forcing starts at the first generated token: the rest of the prefill only watches for an end tag
+(`common_reasoning_budget_accept_prefill`), which still ends the forcing when the prompt closes the block, as with
+`<think></think>` at a budget of 0 (upstream #31374). The forcing used to advance over the prefill's own tokens and
+end before the generation began, so neither the budget nor the guard took effect.
 
 ## Draft verifications in smaller sub-batches
 
 When the unified KV cache is full, the server retries a batch in smaller sub-batches. A slot's draft verification is
 sampled from the logits of one decode, so upstream threw when a sub-batch cut through one ("speculative batch index N is
 not inside the current sub-batch", #24840), which failed every request being processed; an agent session's subagents
-met it beside a long main conversation. Now a cut never falls inside a slot's verification (`spec_aligned_end`: it
-moves before the slot's entries, or past them when they start the sub-batch), a slot whose verification is in another
-sub-batch is sampled after that one, and its indices are made relative to the sub-batch whose logits it reads.
+met it beside a long main conversation. Now a cut never falls inside a slot's verification, nor between it and the pads
+after it (`LLAMA_SPEC_PAD`), which are removed with its rejected drafts; a step without a draft keeps its token with
+its pads the same way (`spec_aligned_end`: the cut moves before the slot's entries, or past them and their pads when
+they start the sub-batch). A slot whose verification is in another sub-batch is sampled after that one, and its
+indices are made relative to the sub-batch whose logits it reads.
 
 ## What did not work
 

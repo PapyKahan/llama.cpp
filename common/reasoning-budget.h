@@ -47,6 +47,11 @@ struct llama_sampler * common_reasoning_budget_init(
 
 common_reasoning_budget_state common_reasoning_budget_get_state(const struct llama_sampler * smpl);
 
+// Accept a token of the generation prompt. While FORCING it only watches for an end sequence (an end tag already in
+// the prompt, e.g. "<think></think>", ends the forcing) and does not advance the forced sequence, which starts at the
+// first generated token; in every other state it is llama_sampler_accept.
+void common_reasoning_budget_accept_prefill(struct llama_sampler * smpl, llama_token token);
+
 // The end sequence that transitioned the sampler to DONE, or nullptr if none
 // was recorded. Cleared when a new start sequence re-arms the sampler.
 const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sampler * smpl);

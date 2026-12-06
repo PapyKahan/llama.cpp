@@ -336,14 +336,10 @@ struct common_sampler * common_sampler_init(
             REASONING_BUDGET_IDLE,
             params.reasoning_loop_guard);
 
+        // a continued reasoning is in the prefill: when it exhausts the budget or loops, the forcing starts at the first
+        // generated token rather than advancing over the prefill, and an end tag later in the prefill still ends it
         for (const auto & token : prefill_tokens) {
-            // a continued reasoning is in the prefill: when it exhausts the budget or loops, the forcing starts at the
-            // first generated token rather than advancing over the prefill
-            const auto state = common_reasoning_budget_get_state(rbudget);
-            if (state == REASONING_BUDGET_FORCING || state == REASONING_BUDGET_WAITING_UTF8) {
-                break;
-            }
-            llama_sampler_accept(rbudget, token);
+            common_reasoning_budget_accept_prefill(rbudget, token);
             LOG_DBG("%s: reasoning-budget accepted prefill token (%d)\n", __func__, token);
         }
     }

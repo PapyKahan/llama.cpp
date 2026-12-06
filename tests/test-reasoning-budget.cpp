@@ -352,6 +352,43 @@ static void test_reasoning_budget_end_match() {
 
 // UTF-8 boundary detection unit test
 // Tests common_utf8_is_complete() from reasoning-budget.h
+// the generation prompt is fed with common_reasoning_budget_accept_prefill
+static void test_reasoning_budget_prefill() {
+    const std::vector<llama_tokens> start = {{100}};
+    const std::vector<llama_tokens> end   = {{101}};
+
+    // budget=0 and the prompt closes the block (thinking off): the end tag in the prompt ends the forcing
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102, 101}, 0, REASONING_BUDGET_IDLE);
+
+        common_reasoning_budget_accept_prefill(sampler, 100); // FORCING
+        common_reasoning_budget_accept_prefill(sampler, 50);  // not an end tag: the forced sequence does not advance
+        common_reasoning_budget_accept_prefill(sampler, 101); // end tag from the prompt, DONE
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+        GGML_ASSERT(common_reasoning_budget_get_end_match(sampler) != nullptr);
+
+        llama_sampler_free(sampler);
+    }
+
+    // a continued reasoning longer than the budget: the forcing starts at the first generated token
+    {
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102, 101}, 2, REASONING_BUDGET_IDLE);
+
+        common_reasoning_budget_accept_prefill(sampler, 100); // COUNTING
+        common_reasoning_budget_accept_prefill(sampler, 50);
+        common_reasoning_budget_accept_prefill(sampler, 51);  // budget exhausted, FORCING
+        common_reasoning_budget_accept_prefill(sampler, 52);  // still in the prompt
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+
+        llama_sampler_accept(sampler, 102); // first forced token
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_FORCING);
+        llama_sampler_accept(sampler, 101); // forced sequence complete
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        llama_sampler_free(sampler);
+    }
+}
+
 static void test_utf8_boundary_detection() {
     // Complete sequences
     GGML_ASSERT(common_utf8_is_complete("hello"));
@@ -511,6 +548,7 @@ int main(void) {
     test_reasoning_budget_clone_mid_forcing();
     test_reasoning_budget_force_manual();
     test_reasoning_budget_end_match();
+    test_reasoning_budget_prefill();
 
     printf("OK (12 tests passed)\n");
 

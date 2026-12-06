@@ -174,8 +174,9 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             }
 
             bool utf8_complete = true;
+            std::string piece;
             if (ctx->vocab != nullptr) {
-                const std::string piece = common_token_to_piece(ctx->vocab, token, false);
+                piece = common_token_to_piece(ctx->vocab, token, false);
                 utf8_complete = common_utf8_is_complete(piece);
             }
 
@@ -189,7 +190,7 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             } else if (ctx->state == REASONING_BUDGET_COUNTING) {
                 ctx->remaining--;
                 if (ctx->loop_lines > 0 && ctx->vocab != nullptr && ctx->remaining > 0 &&
-                        loop_guard_feed(ctx, common_token_to_piece(ctx->vocab, token, false))) {
+                        loop_guard_feed(ctx, piece)) {
                     // ends the reasoning as an exhausted budget does, with the same message
                     LOG_INF("reasoning loop guard: the last %d lines of the reasoning repeat short announcements, ending it\n", ctx->loop_lines);
                     ctx->remaining = 0;
@@ -336,7 +337,13 @@ static struct llama_sampler * common_reasoning_budget_init_state(
             /* .state         = */ initial_state,
             /* .force_pos     = */ 0,
             /* .end_match     = */ -1,
-            /* .loop_lines    = */ std::max(0, loop_lines),
+            // fewer lines than 4 cannot tell a loop from a repeated line
+            /* .loop_lines    = */ loop_lines > 0 ? std::max(4, loop_lines) : 0,
+            /* .loop_line     = */ {},
+            /* .loop_hash     = */ {},
+            /* .loop_len      = */ {},
+            /* .loop_pos      = */ 0,
+            /* .loop_n        = */ 0,
         }
     );
 }
@@ -357,6 +364,20 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
         return REASONING_BUDGET_IDLE;
     }
     return ((const common_reasoning_budget_ctx *)smpl->ctx)->state;
+}
+
+void common_reasoning_budget_accept_prefill(struct llama_sampler * smpl, llama_token token) {
+    auto * ctx = (common_reasoning_budget_ctx *) smpl->ctx;
+    if (ctx->state != REASONING_BUDGET_FORCING) {
+        llama_sampler_accept(smpl, token);
+        return;
+    }
+    const int32_t match = ctx->end_matcher.advance(token);
+    if (match >= 0) {
+        ctx->state     = REASONING_BUDGET_DONE;
+        ctx->end_match = match;
+        COM_TRC("%s", "end tag in the prompt, done\n");
+    }
 }
 
 const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sampler * smpl) {

@@ -3709,6 +3709,13 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 16u*model.hparams.n_layer_all;
     }
 
+    // recurrent snapshots: a state that the slot search moves past the ubatch takes its rollback planes along, a reshape
+    // and 4 nodes per plane for each of the (at most two) states of each recurrent layer, see llm_graph_context::build_rs;
+    // the reserved graphs have no moved state, so they do not count them
+    if (cparams.n_rs_seq > 0 && !cparams.rs_replay) {
+        res += 2u*(1u + 4u*cparams.n_rs_seq)*model.hparams.n_layer_all;
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;

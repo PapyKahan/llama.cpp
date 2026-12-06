@@ -5113,18 +5113,28 @@ private:
 
     // returns true = success ; false = retry with smaller batch size
     // throw std::runtime_error on fatal error
-    // The end of a sub-batch [off, end) moved out of any slot's draft verification: its entries are sampled together
-    // from the logits of one decode (post_decode), so a smaller batch after a full KV cache must not split them. A
-    // slot's entries are consecutive and the slots' ranges disjoint, so one move per range is enough; a range that
-    // starts at off is taken whole, a few tokens past the requested size.
+    // The end of a sub-batch [off, end) moved out of any slot's verification: its entries are sampled together from
+    // the logits of one decode (post_decode), and the pads after them (LLAMA_SPEC_PAD) are removed with its rejected
+    // drafts, so a smaller batch after a full KV cache must not split them. A slot's entries and pads are consecutive
+    // and the slots' ranges disjoint, so one move per range is enough; a range that starts at off is taken whole, a few
+    // tokens past the requested size.
     int32_t spec_aligned_end(int32_t off, int32_t end) const {
         for (const auto & slot : slots) {
-            if (slot.spec_i_batch.empty()) {
+            int32_t lo = 0;
+            int32_t hi = 0;
+            if (!slot.spec_i_batch.empty()) {
+                const auto [a, b] = std::minmax_element(slot.spec_i_batch.begin(), slot.spec_i_batch.end());
+                lo = *a;
+                hi = *b + slot.spec_n_pad;
+            } else if (slot.spec_n_pad > 0 && slot.i_batch >= 0) {
+                // a step without a draft: the sampled token and its pads
+                lo = slot.i_batch;
+                hi = slot.i_batch + slot.spec_n_pad;
+            } else {
                 continue;
             }
-            const auto [lo, hi] = std::minmax_element(slot.spec_i_batch.begin(), slot.spec_i_batch.end());
-            if (*lo < end && end <= *hi) {
-                end = *lo > off ? *lo : *hi + 1;
+            if (lo < end && end <= hi) {
+                end = lo > off ? lo : hi + 1;
             }
         }
         return end;
